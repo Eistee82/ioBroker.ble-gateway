@@ -17,6 +17,7 @@ import { BleScanner, type Advertisement } from './lib/scanner';
 import { readHciInfos } from './lib/hci-info';
 import { GattProxy } from './lib/gatt-proxy';
 import { normalizeUuid } from './lib/uuid';
+import { bluetoothControllerUsers, claimBluetoothController, usedBySuffix } from './lib/used-resources';
 
 interface HciAdapterInfo {
     value: number | string;
@@ -351,6 +352,7 @@ class BleGatewayAdapter extends Adapter {
                 this.noble = nobleModule.withBindings ? nobleModule.withBindings('hci') : nobleModule;
             }
             this.currentHci = hciId;
+            void claimBluetoothController(this, hciId);
             this.noble.on?.('stateChange', (state: string) => this.handlePowerState(state));
             this.scanner = new BleScanner(this.noble, {
                 info: m => this.log.info(m),
@@ -783,6 +785,9 @@ class BleGatewayAdapter extends Adapter {
                         { value: 1, label: 'hci1' },
                     ];
                 }
+                // controllers other instances announced (js-controller 8) stay visible, but are marked
+                const users = await bluetoothControllerUsers(this);
+                adapters = adapters.map(a => ({ ...a, label: `${a.label}${usedBySuffix(users, a.label)}` }));
                 if (obj.callback) {
                     this.sendTo(obj.from, obj.command, adapters, obj.callback);
                 }

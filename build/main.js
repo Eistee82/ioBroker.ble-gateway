@@ -6,6 +6,7 @@ const scanner_1 = require("./lib/scanner");
 const hci_info_1 = require("./lib/hci-info");
 const gatt_proxy_1 = require("./lib/gatt-proxy");
 const uuid_1 = require("./lib/uuid");
+const used_resources_1 = require("./lib/used-resources");
 const MAC_RE = /^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$/i;
 const ALIVE_PREFIX = 'system.adapter.';
 const ALIVE_SUFFIX = '.alive';
@@ -307,6 +308,7 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
                 this.noble = nobleModule.withBindings ? nobleModule.withBindings('hci') : nobleModule;
             }
             this.currentHci = hciId;
+            void (0, used_resources_1.claimBluetoothController)(this, hciId);
             this.noble.on?.('stateChange', (state) => this.handlePowerState(state));
             this.scanner = new scanner_1.BleScanner(this.noble, {
                 info: m => this.log.info(m),
@@ -708,6 +710,9 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
                         { value: 1, label: 'hci1' },
                     ];
                 }
+                // controllers other instances announced (js-controller 8) stay visible, but are marked
+                const users = await (0, used_resources_1.bluetoothControllerUsers)(this);
+                adapters = adapters.map(a => ({ ...a, label: `${a.label}${(0, used_resources_1.usedBySuffix)(users, a.label)}` }));
                 if (obj.callback) {
                     this.sendTo(obj.from, obj.command, adapters, obj.callback);
                 }
