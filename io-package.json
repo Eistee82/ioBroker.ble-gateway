@@ -1,8 +1,21 @@
 {
   "common": {
     "name": "ble-gateway",
-    "version": "0.1.2",
+    "version": "0.1.3",
     "news": {
+      "0.1.3": {
+        "en": "The Bluetooth controller is registered as used with js-controller 8, so other adapters (e.g. bluetooth-player) leave it alone. Controllers that other instances use are marked in the list and give a warning",
+        "de": "Der Bluetooth-Controller ist für JS-Controller 8 registriert, andere Adapter (z. B. Bluetooth-Player) lassen ihn weg. Controller anderer Instanzen sind in der Liste markiert und warnen",
+        "ru": "Контроллер Bluetooth зарегистрирован как используемый в js-controller 8, поэтому другие адаптеры (например, bluetooth-плеер) оставляют его в покое. Контроллеры, используемые в других экземплярах, отмечены в списке и содержат предупреждение",
+        "pt": "O controle Bluetooth é registrado como usado no js-controller 8, então outros adaptadores (ex: bluetooth-player) o deixam em paz. Controles usados por outras instâncias são marcados na lista e avisam",
+        "nl": "De Bluetooth-controller is geregistreerd zoals gebruikt bij de js-controller 8, dus andere adapters (bijvoorbeeld een bluetooth-speler) laten dat met rust. Verwerkingsverantwoordelijken die in andere instanties worden gebruikt, zijn in de lijst gemarkeerd en geven een waarschuwing",
+        "fr": "La manette Bluetooth est enregistrée comme étant utilisée avec JS-Controller 8, donc d'autres adaptateurs (lecteur Bluetooth) la laissent de côté. Les manettes utilisées par d'autres instances sont marquées dans la liste et avertissent",
+        "it": "Il controller Bluetooth è registrato con js-controller 8, quindi altri adattatori (ad es. Bluetooth-Player) lo lasciano stare. I controller usati da altre istanze sono nell'elenco e avvisano",
+        "es": "El mando Bluetooth está registrado como usado en el js-controller 8, por lo que otros adaptadores (por ejemplo, un reproductor Bluetooth) lo dejan así. Los controladores que utilizan otras instancias aparecen en la lista y dan un aviso",
+        "pl": "Kontroler Bluetooth jest zarejestrowany jako używany z js-controller 8, więc inne adaptery (np. odtwarzacz bluetooth) pozostawiają go w spokoju. Kontrolery, których używają inne instancje, są oznaczone na liście i dają ostrzeżenie",
+        "uk": "Контролер Bluetooth зареєстрований як використовується з js-controller 8, тому інші адаптери (наприклад, Bluetooth-плеєр) залишають його в спокої. Контролери, які використовують інші екземпляри, відзначаються в списку і дають попередження",
+        "zh-cn": "蓝牙控制器注册为在 js-controller 8 中使用，因此其他适配器（例如蓝牙播放器）将其置之不理。其他实例使用的控制器会在列表中标记并发出警告"
+      },
       "0.1.2": {
         "en": "Updated packages",
         "de": "Neue Pakete",
