@@ -335,6 +335,56 @@ describe('RadioSupervisor', () => {
         expect(sup.status().lastRestart.reason).to.match(/no heartbeat/);
     });
 
+    it('a heartbeat that arrives before a late check does not move the heartbeat time past the present', async () => {
+        let clock = 1000000;
+        const queue = [];
+        const fake = {
+            setTimeout: (cb, ms) => {
+                const t = { at: clock + ms, cb, live: true };
+                queue.push(t);
+                return t;
+            },
+            clearTimeout: t => {
+                if (t) {
+                    t.live = false;
+                }
+            },
+            delay: () => Promise.resolve(),
+        };
+        const next = () => {
+            const live = queue.filter(t => t.live);
+            const n = live.reduce((a, b) => (b.at < a.at ? b : a));
+            n.live = false;
+            return n;
+        };
+        const sup = setup({
+            timers: fake,
+            now: () => clock,
+            timing: { heartbeatTimeoutMs: 3000, checkIntervalMs: 1000, startupTimeoutMs: 1e9, offStartupTimeoutMs: 1e9 },
+            childOptions: () => ({ autoState: '' }),
+        });
+        await sup.start();
+        const child = children[0];
+        child.hbOn = false;
+        // This process is blocked for a long time; a heartbeat is processed right before the late check.
+        const check = next();
+        clock = check.at + 20000;
+        child.msg({ t: 'hb', lagMs: 0 });
+        check.cb();
+        expect(child.killedWith).to.equal(undefined);
+        // From now on the worker is silent and this process is no longer blocked.
+        const silentSince = clock;
+        let rounds = 0;
+        while (!child.killedWith && rounds < 50) {
+            const n = next();
+            clock = Math.max(clock, n.at);
+            rounds++;
+            n.cb();
+        }
+        expect(child.killedWith).to.equal('SIGKILL');
+        expect(clock - silentSince).to.be.within(3000, 5000);
+    });
+
     it('filters survive a restart', async () => {
         const sup = setup();
         const child = await ready(sup);

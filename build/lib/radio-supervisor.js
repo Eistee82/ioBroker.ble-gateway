@@ -694,7 +694,8 @@ class RadioSupervisor {
             // Only the blocked time is credited, so a worker that hangs while this process is
             // blocked again and again is still killed after enough unblocked time.
             this.log.debug(`Crediting a heartbeat check, this process was blocked for ${late} ms`);
-            this.lastHb += late - this.timing.checkIntervalMs;
+            // Never past the present: a heartbeat processed after the block must not push it into the future.
+            this.lastHb = Math.min(t, this.lastHb + (late - this.timing.checkIntervalMs));
         }
         if (t - this.lastHb > this.timing.heartbeatTimeoutMs) {
             this.restart(`no heartbeat for ${Math.round((t - this.lastHb) / 1000)} s`);
