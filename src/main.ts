@@ -169,8 +169,6 @@ class BleGatewayAdapter extends Adapter {
     private readonly registry = new SubscriptionRegistry();
     private readonly radio: RadioSupervisor;
     // The controller the radio process was started for (the first start fixes it).
-    private radioControllerSet = false;
-    private radioController: number | string | undefined;
     // The controller that was announced as used (js-controller 8).
     private claimedHci = -1;
     private pruneTimer: ioBroker.Interval | undefined;
@@ -345,13 +343,9 @@ class BleGatewayAdapter extends Adapter {
         return hci;
     }
 
-    // Starts the radio process (once); the first call fixes the controller.
-    private async startRadio(value?: number | string): Promise<void> {
-        if (!this.radioControllerSet) {
-            this.radioControllerSet = true;
-            this.radioController = value ?? this.config.hciDevice;
-        }
-        await this.radio.start(this.radioController);
+    // Starts the radio process (if needed); it always uses the configured controller.
+    private async startRadio(): Promise<void> {
+        await this.radio.start(this.config.hciDevice);
     }
 
     // ---- subscriptions ----------------------------------------------------
@@ -619,7 +613,7 @@ class BleGatewayAdapter extends Adapter {
         try {
             const wanted = msg.hciDevice !== undefined && msg.hciDevice !== '' ? msg.hciDevice : this.config.hciDevice;
             await this.checkDiagController(wanted);
-            await this.startRadio(wanted);
+            await this.startRadio();
             const found = await this.radio.request<DiagScanDevice[]>('diagScan', 'adapter', { ms });
             const list = found.filter(d => matchesPrefix(d.localName, prefixes)).sort((a, b) => b.rssi - a.rssi);
             this.reply(obj, list);
@@ -630,17 +624,23 @@ class BleGatewayAdapter extends Adapter {
         }
     }
 
-    // The radio process cannot change its controller; a scan on another one needs a restart of the adapter.
+    // The radio process cannot change its controller and a diagnostic scan never picks it: a scan on
+    // another controller than the configured one needs the setting saved (which restarts the adapter).
     private async checkDiagController(wanted: number | string): Promise<void> {
-        if (!this.radioControllerSet || String(wanted) === String(this.radioController)) {
-            return;
-        }
-        const running = this.radio.hciId();
-        if (running < 0) {
-            return;
-        }
+        // A requested controller that is not present gives RADIO_UNAVAILABLE with the list of controllers.
         const hci = await this.lookupHci(wanted);
-        if (hci !== running) {
+        if (String(wanted) === String(this.config.hciDevice)) {
+            return;
+        }
+        let current = this.radio.hciId();
+        if (current < 0) {
+            try {
+                current = await this.lookupHci(this.config.hciDevice);
+            } catch {
+                current = -1; // the configured controller is not present: any other one is "another"
+            }
+        }
+        if (hci !== current) {
             throw new GatewayError(
                 'INVALID_ARGUMENT',
                 `Cannot switch to hci${hci} in-process — please restart the adapter to apply the change.`,

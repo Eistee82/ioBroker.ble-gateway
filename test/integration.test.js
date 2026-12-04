@@ -51,6 +51,17 @@ tests.integration(path.join(__dirname, '..'), {
                 expect(await stateVal('info.connection')).to.equal(false);
             });
 
+            it('a diagnostic scan on another controller is refused before the radio runs and starts nothing', async function () {
+                this.timeout(30000);
+                const res = await send('scan', { duration: 500, hciDevice: 1 });
+                expect(res.code).to.equal('INVALID_ARGUMENT');
+                expect(res.error).to.equal(
+                    'Cannot switch to hci1 in-process — please restart the adapter to apply the change.',
+                );
+                const status = await send('getStatus', {});
+                expect(status.radio.state).to.equal('stopped');
+            });
+
             it('subscribe without subscriptionId is rejected with a code', async function () {
                 this.timeout(30000);
                 const res = await send('subscribe', { filter: {} });
@@ -101,6 +112,13 @@ tests.integration(path.join(__dirname, '..'), {
                 expect(list.map(d => d.address)).to.include('aa:bb:cc:dd:ee:01');
                 expect(list[0].localName).to.equal('fake');
                 expect(await send('scan', { duration: 500, namePrefixes: 'nothing' })).to.deep.equal([]);
+            });
+
+            it('a diagnostic scan on the configured controller still works', async function () {
+                this.timeout(30000);
+                const list = await send('scan', { duration: 500, hciDevice: 0 });
+                expect(list).to.be.an('array');
+                expect(list.map(d => d.address)).to.include('aa:bb:cc:dd:ee:01');
             });
 
             it('a second diagnostic scan at the same time is BUSY', async function () {
