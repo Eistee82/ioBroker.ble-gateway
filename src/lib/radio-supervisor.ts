@@ -883,6 +883,25 @@ export class RadioSupervisor {
             stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
             serialization: 'json',
         });
+        // Whatever ends this process (unload, crash, process.exit), a radio process whose event loop
+        // hangs cannot end itself on the closed IPC channel. The exit handler runs synchronously.
+        const killOnExit = (): void => {
+            try {
+                proc.kill('SIGKILL');
+            } catch {
+                // already gone
+            }
+        };
+        process.on('exit', killOnExit);
+        const forget = (): void => {
+            process.removeListener('exit', killOnExit);
+        };
+        proc.once('exit', forget);
+        proc.once('error', () => {
+            if (proc.pid === undefined) {
+                forget();
+            }
+        });
         let lines = 0;
         let rest = '';
         const line = (text: string): void => {

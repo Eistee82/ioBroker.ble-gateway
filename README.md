@@ -56,8 +56,10 @@ freezes the adapter or js-controller. This also holds in compact mode.
   a warning with the reason. Subscriptions stay; filters and scan are re-applied
   when the new process is ready. A request that arrives while the process starts
   waits up to 15 s for it.
-- On unload the radio process is asked to stop and is killed after about 3 s. If
-  the adapter process dies, the radio process ends itself.
+- On unload the radio process is asked to stop and is killed after about 3 s
+  (`stopTimeout` of the adapter is 4 s, so js-controller waits for it). When the
+  adapter process ends, whatever the reason, it kills the radio process in its exit
+  handler, and a healthy radio process also ends when its IPC channel closes.
 - The radio process has a limited V8 heap (128 MB).
 - `info.connection` is true while the radio process is ready and the controller
   is on.

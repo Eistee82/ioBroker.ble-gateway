@@ -1,6 +1,7 @@
 // RadioSupervisor with real child processes.
 const { expect } = require('chai');
 const path = require('node:path');
+const { spawn } = require('node:child_process');
 const { RadioSupervisor } = require('../../build/lib/radio-supervisor');
 
 const BLOCKING_WORKER = path.join(__dirname, '../fixtures/blocking-worker.js');
@@ -137,5 +138,29 @@ describe('RadioSupervisor with real processes', function () {
             }
         }, 3000, 'the worker to end');
         expect(sup.status().state).to.equal('stopped');
+    });
+    it('a worker with a blocked event loop does not outlive the adapter process', async () => {
+        const parent = spawn(process.execPath, [path.join(__dirname, '../fixtures/exit-parent.js')], {
+            stdio: ['ignore', 'pipe', 'inherit'],
+        });
+        let out = '';
+        parent.stdout.on('data', d => {
+            out += d;
+        });
+        const exited = new Promise(resolve => parent.on('exit', resolve));
+        const pid = Number(
+            (await waitFor(() => /CHILD (\d+)/.exec(out), 5000, 'the pid of the radio process'))[1],
+        );
+        pids.add(pid);
+        await exited;
+        // The adapter process is gone; its radio process must be gone with it, with no help of its own event loop.
+        await waitFor(() => {
+            try {
+                process.kill(pid, 0);
+                return false;
+            } catch {
+                return true;
+            }
+        }, 2000, 'the radio process to end');
     });
 });
