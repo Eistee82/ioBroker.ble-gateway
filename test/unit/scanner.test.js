@@ -335,7 +335,31 @@ describe('BleScanner', () => {
         const ad = { address: 'aa:bb:cc:dd:ee:ff', rssi: -50, advertisement: {} };
         expect(() => noble.emit('discover', ad)).to.not.throw();
         expect(() => noble.emit('discover', ad)).to.not.throw();
-        expect(logs.debug.filter(m => /unusable peripheral/.test(m))).to.have.length(1);
+        const notes = logs.debug.filter(m => /unusable peripheral/.test(m));
+        expect(notes).to.have.length(1);
+        expect(notes[0]).to.contain('(1 since the last note)');
+    });
+
+    it('the error note is repeated after 60 s with the number of errors in between', async () => {
+        const { noble, scanner, logs } = make();
+        await scanner.start(() => {
+            throw new Error('boom');
+        });
+        const ad = { address: 'aa:bb:cc:dd:ee:ff', rssi: -50, advertisement: {} };
+        const realNow = Date.now;
+        try {
+            noble.emit('discover', ad);
+            noble.emit('discover', ad);
+            noble.emit('discover', ad);
+            const later = realNow() + 61000;
+            Date.now = () => later;
+            noble.emit('discover', ad);
+        } finally {
+            Date.now = realNow;
+        }
+        const notes = logs.debug.filter(m => /unusable peripheral/.test(m));
+        expect(notes).to.have.length(2);
+        expect(notes[1]).to.contain('(3 since the last note)');
     });
 
     it('poweredOff while scanning makes silentMs positive; poweredOn and a successful start bring it back to 0', async () => {

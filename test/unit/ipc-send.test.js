@@ -73,4 +73,14 @@ describe('createIpcSender', () => {
         send(ADS);
         expect(raw.sent).to.have.length(2);
     });
+
+    it('a send callback that reports an error still frees the ads backpressure', () => {
+        const raw = makeRaw();
+        const send = createIpcSender(raw);
+        expect(send(ADS)).to.equal(true);
+        expect(send(ADS)).to.equal(false);
+        raw.callbacks[0](new Error('EPIPE'));
+        expect(send(ADS)).to.equal(true);
+        expect(raw.sent).to.have.length(2);
+    });
 });
