@@ -46,12 +46,15 @@ class RadioEngine {
     devices = new Map();
     finders = new Map();
     diag = null;
+    // The running diagnostic scan: its wait timer and the way to end that wait early (shutdown).
+    diagTimer;
+    diagAbort;
     // Advertisement bundling.
     pending = [];
     batchTimer;
     // The last `ads` was refused by the IPC channel: the next bundle is dropped.
     dropNext = false;
-    counters = { adErrors: 0, droppedBatches: 0, droppedAds: 0 };
+    counters = { adErrors: 0, droppedBatches: 0, droppedAds: 0, scanRestarts: 0 };
     lastLogAt = new Map();
     lastState = null;
     // Silence watchdog.
@@ -191,6 +194,12 @@ class RadioEngine {
                 finder.abort(new errors_1.GatewayError('RADIO_UNAVAILABLE', errors_1.GATEWAY_STOPPING));
             }
         }
+        // A running diagnostic scan ends now with an error instead of after its full duration.
+        this.timers.clearTimeout(this.diagTimer);
+        this.diagTimer = undefined;
+        this.diagAbort?.(new errors_1.GatewayError('RADIO_UNAVAILABLE', errors_1.GATEWAY_STOPPING));
+        this.diagAbort = undefined;
+        this.diag = null;
         // stop() clears the wish for a scan at once, so the end of a GATT pause in disconnectAll() cannot restart it.
         const work = Promise.allSettled([this.scanner.stop(), this.gatt.disconnectAll()]);
         let timer;
@@ -287,13 +296,26 @@ class RadioEngine {
         let list;
         try {
             await this.syncScan();
+            if (this.stopped) {
+                throw new errors_1.GatewayError('RADIO_UNAVAILABLE', errors_1.GATEWAY_STOPPING);
+            }
             const duration = Math.min(Math.round(ms), MAX_DIAG_MS);
             this.log.info(`Diagnostic scan for ${duration} ms...`);
-            await this.timers.delay(duration);
+            // A tracked timer (not timers.delay), so shutdown() can end the wait.
+            await new Promise((resolve, reject) => {
+                this.diagAbort = reject;
+                this.diagTimer = this.timers.setTimeout(resolve, duration);
+            });
+            this.diagTimer = undefined;
+            this.diagAbort = undefined;
             list = [...diag.values()].sort((a, b) => b.rssi - a.rssi);
         }
         catch (e) {
-            this.diag = null;
+            this.diagTimer = undefined;
+            this.diagAbort = undefined;
+            if (this.diag === diag) {
+                this.diag = null;
+            }
             await this.syncScan().catch(() => undefined);
             throw e;
         }
@@ -482,6 +504,7 @@ class RadioEngine {
             this.silenceWarned = true;
             this.log.warn(msg);
         }
+        this.counters.scanRestarts++;
         this.scanner.restart().catch(e => this.log.debug(`Scan restart failed: ${errorText(e)}`));
     }
     failSilence(reason) {

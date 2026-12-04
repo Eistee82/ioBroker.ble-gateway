@@ -97,6 +97,7 @@ export class BleScanner {
     private lastAdvAt = 0;
     // Since when the scan has been down although it is wanted and not suspended (0 = not down).
     private downSince = 0;
+    private lastDiscoverErrorAt = 0;
 
     public constructor(noble: any, log: MinimalLogger, timers: AdapterTimers, options: ScannerOptions = {}) {
         this.noble = noble;
@@ -342,6 +343,51 @@ export class BleScanner {
         }
     }
 
+    private handleDiscover(p: any): void {
+        this.lastAdvAt = Date.now();
+        const cb = this.onAdv;
+        if (!cb) {
+            return;
+        }
+        const addr = (p.address || '').toLowerCase();
+        if (!addr) {
+            return;
+        }
+        const a = p.advertisement || {};
+        const serviceData = Array.isArray(a.serviceData)
+            ? a.serviceData.map((sd: any) => ({
+                  uuid: String(sd.uuid),
+                  data: Buffer.isBuffer(sd.data) ? sd.data : Buffer.from(sd.data || []),
+              }))
+            : undefined;
+        cb(
+            {
+                address: addr,
+                addressType: p.addressType || 'unknown',
+                rssi: typeof p.rssi === 'number' ? p.rssi : 0,
+                connectable: typeof p.connectable === 'boolean' ? p.connectable : undefined,
+                localName: a.localName || undefined,
+                txPowerLevel: typeof a.txPowerLevel === 'number' ? a.txPowerLevel : undefined,
+                serviceUuids: Array.isArray(a.serviceUuids) && a.serviceUuids.length ? a.serviceUuids : undefined,
+                manufacturerData: Buffer.isBuffer(a.manufacturerData) ? a.manufacturerData : undefined,
+                serviceData: serviceData && serviceData.length ? serviceData : undefined,
+            },
+            p,
+        );
+    }
+
+    // Debug line for a noble peripheral that could not be normalised, at most once a minute.
+    private logDiscoverError(e: unknown): void {
+        const now = Date.now();
+        if (now - this.lastDiscoverErrorAt < 60000) {
+            return;
+        }
+        this.lastDiscoverErrorAt = now;
+        this.log.debug(
+            `Advertisement of an unusable peripheral ignored: ${e instanceof Error ? e.message : String(e)}`,
+        );
+    }
+
     private async doStart(): Promise<void> {
         if (!this.isPoweredOn()) {
             // No waiting here: that would block every queued step. The
@@ -353,36 +399,12 @@ export class BleScanner {
         }
         this.clearTimer('retryTimer');
         this.onDiscover = (p: any): void => {
-            this.lastAdvAt = Date.now();
-            const cb = this.onAdv;
-            if (!cb) {
-                return;
+            // Runs inside noble's event emitter: nothing may escape from here.
+            try {
+                this.handleDiscover(p);
+            } catch (e) {
+                this.logDiscoverError(e);
             }
-            const addr = (p.address || '').toLowerCase();
-            if (!addr) {
-                return;
-            }
-            const a = p.advertisement || {};
-            const serviceData = Array.isArray(a.serviceData)
-                ? a.serviceData.map((sd: any) => ({
-                      uuid: String(sd.uuid),
-                      data: Buffer.isBuffer(sd.data) ? sd.data : Buffer.from(sd.data || []),
-                  }))
-                : undefined;
-            cb(
-                {
-                    address: addr,
-                    addressType: p.addressType || 'unknown',
-                    rssi: typeof p.rssi === 'number' ? p.rssi : 0,
-                    connectable: typeof p.connectable === 'boolean' ? p.connectable : undefined,
-                    localName: a.localName || undefined,
-                    txPowerLevel: typeof a.txPowerLevel === 'number' ? a.txPowerLevel : undefined,
-                    serviceUuids: Array.isArray(a.serviceUuids) && a.serviceUuids.length ? a.serviceUuids : undefined,
-                    manufacturerData: Buffer.isBuffer(a.manufacturerData) ? a.manufacturerData : undefined,
-                    serviceData: serviceData && serviceData.length ? serviceData : undefined,
-                },
-                p,
-            );
         };
         this.noble.on('discover', this.onDiscover);
         try {

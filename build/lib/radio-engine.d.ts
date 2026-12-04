@@ -25,6 +25,8 @@ export interface EngineStats {
     droppedBatches: number;
     /** Advertisements dropped because a bundle would have grown too large. */
     droppedAds: number;
+    /** Scan restarts triggered by the silence watchdog. */
+    scanRestarts: number;
 }
 type Send = (msg: WorkerMessage) => boolean;
 export declare class RadioEngine {
@@ -46,6 +48,8 @@ export declare class RadioEngine {
     private readonly devices;
     private readonly finders;
     private diag;
+    private diagTimer;
+    private diagAbort;
     private pending;
     private batchTimer;
     private dropNext;

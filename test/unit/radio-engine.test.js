@@ -289,6 +289,18 @@ describe('RadioEngine', () => {
         expect(Date.now() - started).to.be.below(1000);
     });
 
+    it('shutdown ends a running diagnostic scan at once with RADIO_UNAVAILABLE', async () => {
+        const { engine, call } = setup({ peripheralFreshMs: 2000 });
+        const running = call('diagScan', OWNER, { ms: 5000 });
+        await sleep(30);
+        const started = Date.now();
+        await engine.shutdown();
+        const res = await running;
+        expect(Date.now() - started).to.be.below(1000);
+        expect(res.error.code).to.equal('RADIO_UNAVAILABLE');
+        expect(res.error.error).to.equal('Bluetooth gateway is stopping');
+    });
+
     describe('defence in depth', () => {
         it('an invalid filter rejects the whole setFilters and keeps the previous filters', async () => {
             const { noble, call, of } = setup();
@@ -336,17 +348,11 @@ describe('RadioEngine', () => {
             const { engine, noble, call, of } = setup({ silenceMs: 60 });
             await call('setFilters', OWNER, { filters: [{}] });
             // no advertisement ever arrived; now the stack stops the scan and no start works any more
-            let restarts = 0;
-            const restart = engine.scanner.restart.bind(engine.scanner);
-            engine.scanner.restart = () => {
-                restarts++;
-                return restart();
-            };
             noble.startImpl = never;
             noble.emit('scanStop');
             const fail = await waitFor(() => of('fail')[0], 1500, 'fail');
             expect(fail.reason).to.match(/^scan is wanted but not running for \d+ s$/);
-            expect(restarts).to.equal(1);
+            expect(engine.stats().scanRestarts).to.equal(1);
         });
     });
 });

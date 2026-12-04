@@ -55,6 +55,8 @@ export interface EngineStats {
     droppedBatches: number;
     /** Advertisements dropped because a bundle would have grown too large. */
     droppedAds: number;
+    /** Scan restarts triggered by the silence watchdog. */
+    scanRestarts: number;
 }
 
 type Send = (msg: WorkerMessage) => boolean;
@@ -101,13 +103,16 @@ export class RadioEngine {
     private readonly devices = new Map<string, CachedDevice>();
     private readonly finders = new Map<string, Set<Finder>>();
     private diag: Map<string, DiagScanDevice> | null = null;
+    // The running diagnostic scan: its wait timer and the way to end that wait early (shutdown).
+    private diagTimer: ioBroker.Timeout | undefined;
+    private diagAbort: ((e: Error) => void) | undefined;
 
     // Advertisement bundling.
     private pending: WireAdvertisement[] = [];
     private batchTimer: ioBroker.Timeout | undefined;
     // The last `ads` was refused by the IPC channel: the next bundle is dropped.
     private dropNext = false;
-    private readonly counters: EngineStats = { adErrors: 0, droppedBatches: 0, droppedAds: 0 };
+    private readonly counters: EngineStats = { adErrors: 0, droppedBatches: 0, droppedAds: 0, scanRestarts: 0 };
     private readonly lastLogAt = new Map<string, number>();
 
     private lastState: { powerState: string; scanning: boolean } | null = null;
@@ -260,6 +265,12 @@ export class RadioEngine {
                 finder.abort(new GatewayError('RADIO_UNAVAILABLE', GATEWAY_STOPPING));
             }
         }
+        // A running diagnostic scan ends now with an error instead of after its full duration.
+        this.timers.clearTimeout(this.diagTimer);
+        this.diagTimer = undefined;
+        this.diagAbort?.(new GatewayError('RADIO_UNAVAILABLE', GATEWAY_STOPPING));
+        this.diagAbort = undefined;
+        this.diag = null;
         // stop() clears the wish for a scan at once, so the end of a GATT pause in disconnectAll() cannot restart it.
         const work = Promise.allSettled([this.scanner.stop(), this.gatt.disconnectAll()]);
         let timer: ioBroker.Timeout | undefined;
@@ -368,12 +379,25 @@ export class RadioEngine {
         let list: DiagScanDevice[];
         try {
             await this.syncScan();
+            if (this.stopped) {
+                throw new GatewayError('RADIO_UNAVAILABLE', GATEWAY_STOPPING);
+            }
             const duration = Math.min(Math.round(ms), MAX_DIAG_MS);
             this.log.info(`Diagnostic scan for ${duration} ms...`);
-            await this.timers.delay(duration);
+            // A tracked timer (not timers.delay), so shutdown() can end the wait.
+            await new Promise<void>((resolve, reject) => {
+                this.diagAbort = reject;
+                this.diagTimer = this.timers.setTimeout(resolve, duration);
+            });
+            this.diagTimer = undefined;
+            this.diagAbort = undefined;
             list = [...diag.values()].sort((a, b) => b.rssi - a.rssi);
         } catch (e) {
-            this.diag = null;
+            this.diagTimer = undefined;
+            this.diagAbort = undefined;
+            if (this.diag === diag) {
+                this.diag = null;
+            }
             await this.syncScan().catch(() => undefined);
             throw e;
         }
@@ -573,6 +597,7 @@ export class RadioEngine {
             this.silenceWarned = true;
             this.log.warn(msg);
         }
+        this.counters.scanRestarts++;
         this.scanner.restart().catch(e => this.log.debug(`Scan restart failed: ${errorText(e)}`));
     }
 

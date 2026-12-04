@@ -59,6 +59,7 @@ export declare class BleScanner {
     private scanStartedAt;
     private lastAdvAt;
     private downSince;
+    private lastDiscoverErrorAt;
     constructor(noble: any, log: MinimalLogger, timers: AdapterTimers, options?: ScannerOptions);
     getPowerState(): string;
     isPoweredOn(): boolean;
@@ -97,6 +98,8 @@ export declare class BleScanner {
     /** Run a noble call, but give up waiting for it after the operation timeout. */
     private withTimeout;
     private handleExternalScanStop;
+    private handleDiscover;
+    private logDiscoverError;
     private doStart;
     private resetNoble;
     private handleStartFailure;

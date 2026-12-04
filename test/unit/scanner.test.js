@@ -305,4 +305,18 @@ describe('BleScanner', () => {
         expect(seen[0].address).to.equal('aa:bb:cc:dd:ee:ff');
         expect(seen[0].rssi).to.equal(-60);
     });
+
+    it('does not let a malformed peripheral escape into noble, and logs it at debug at most once a minute', async () => {
+        const { noble, scanner, logs } = make();
+        const seen = [];
+        await scanner.start(adv => seen.push(adv));
+        const bad = { address: 'aa:bb:cc:dd:ee:ff', advertisement: { serviceData: [null] } };
+        expect(() => noble.emit('discover', bad)).to.not.throw();
+        expect(() => noble.emit('discover', bad)).to.not.throw();
+        const lines = logs.debug.filter(m => /unusable peripheral/.test(m));
+        expect(lines).to.have.length(1);
+        // later advertisements still arrive
+        noble.emit('discover', { address: 'aa:bb:cc:dd:ee:ff', rssi: -50, advertisement: {} });
+        expect(seen).to.have.length(1);
+    });
 });
