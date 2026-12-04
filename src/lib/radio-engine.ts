@@ -95,7 +95,14 @@ export class RadioEngine {
     private readonly scanner: BleScanner;
     private readonly gatt: GattProxy;
     private readonly advHandler = (adv: Advertisement, peripheral: any): void => this.onAdvertisement(adv, peripheral);
-    private readonly stateListener = (): void => this.sendState();
+    private readonly stateListener = (): void => {
+        if (!this.scanner.isPoweredOn()) {
+            // noble throws its peripherals away when the controller goes: a connect to one of ours would
+            // open a link that noble does not know, and nobody would own it.
+            this.devices.clear();
+        }
+        this.sendState();
+    };
 
     private stopped = false;
     // Union of the subscription filters (normalised); empty = nobody needs advertisements.
@@ -495,11 +502,20 @@ export class RadioEngine {
         return entry ? { rssi: entry.rssi, ageMs: Math.max(0, Date.now() - entry.lastSeen) } : undefined;
     }
 
+    // noble only handles the events of peripherals it still has (checked defensively: it is an internal Map).
+    private nobleKnows(peripheral: any): boolean {
+        const known = this.noble?._peripherals;
+        if (known && typeof known.get === 'function' && typeof peripheral?.id === 'string') {
+            return known.get(peripheral.id) === peripheral;
+        }
+        return true;
+    }
+
     // The noble peripheral for a MAC: from the cache if seen recently, otherwise
     // scan until the device advertises (or the timeout hits).
     private findPeripheral(address: string, timeoutMs: number): Promise<any> {
         const cached = this.devices.get(address);
-        if (cached && Date.now() - cached.lastSeen < this.freshMs) {
+        if (cached && Date.now() - cached.lastSeen < this.freshMs && this.nobleKnows(cached.peripheral)) {
             return Promise.resolve(cached.peripheral);
         }
         return new Promise((resolve, reject) => {

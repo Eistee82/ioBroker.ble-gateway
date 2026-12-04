@@ -160,6 +160,44 @@ describe('RadioEngine', () => {
         expect(of('link').map(m => m.address)).to.deep.equal([DEV1, null]);
     });
 
+    describe('peripherals that noble threw away', () => {
+        it('a power loss empties the device cache: the connect waits for a fresh advertisement', async () => {
+            const { noble, call } = setup({ peripheralFreshMs: 5000 });
+            await call('setFilters', OWNER, { filters: [{ macs: [DEV1] }] });
+            const stale = noble.advertise({ address: DEV1 });
+            noble.state = 'poweredOff';
+            noble.emit('stateChange', 'poweredOff');
+            noble.state = 'poweredOn';
+            noble.emit('stateChange', 'poweredOn');
+            // a real noble creates a new peripheral object for the next advertisement
+            noble.peripherals.delete(DEV1);
+            const connect = call('gattConnect', OWNER, { address: DEV1, discoverTimeoutMs: 1000 });
+            await sleep(60);
+            expect(stale.connectCalls).to.equal(0);
+            const fresh = noble.advertise({ address: DEV1 });
+            expect(fresh).to.not.equal(stale);
+            const res = await connect;
+            expect(res.result.connectionId).to.equal('gatt1');
+            expect(stale.connectCalls).to.equal(0);
+            expect(fresh.connectCalls).to.equal(1);
+        });
+
+        it('a device that is cached but unknown to noble is not connected', async () => {
+            const { noble, call } = setup({ peripheralFreshMs: 5000 });
+            await call('setFilters', OWNER, { filters: [{ macs: [DEV1] }] });
+            const p = noble.advertise({ address: DEV1 });
+            noble._peripherals = new Map();
+            const res = await call('gattConnect', OWNER, { address: DEV1, discoverTimeoutMs: 50 });
+            expect(res.error.code).to.equal('DEVICE_NOT_SEEN');
+            expect(p.connectCalls).to.equal(0);
+            // known to noble again: the cached object is used
+            noble._peripherals.set(p.id, p);
+            noble.advertise({ address: DEV1 });
+            const ok = await call('gattConnect', OWNER, { address: DEV1, discoverTimeoutMs: 50 });
+            expect(ok.result.connectionId).to.be.a('string');
+        });
+    });
+
     it('connect reports conns before res and pushes notifications to the owner', async () => {
         const { noble, call, sent } = setup({ peripheralFreshMs: 2000 });
         await call('setFilters', OWNER, { filters: [{ macs: [DEV1] }] });

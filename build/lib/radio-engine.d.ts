@@ -89,6 +89,7 @@ export declare class RadioEngine {
     private processAdvertisement;
     private flushAds;
     private lastRssi;
+    private nobleKnows;
     private findPeripheral;
     private tick;
     private checkSilence;
