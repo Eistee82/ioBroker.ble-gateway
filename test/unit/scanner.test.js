@@ -15,9 +15,10 @@ function makeNoble() {
     noble.stopCalls = 0;
     noble.startArgs = null;
     noble.startImpl = () => Promise.resolve();
-    // A real noble reports every stop, also our own, with a scanStop event.
+    // A real noble reports every stop, also our own, with a scanStop event, and resolves the
+    // stop when it emits it (a once-listener behind ours).
     noble.stopImpl = () => {
-        process.nextTick(() => noble.emit('scanStop'));
+        noble.emit('scanStop');
         return Promise.resolve();
     };
     noble.startScanningAsync = (...args) => {
@@ -385,5 +386,69 @@ describe('BleScanner', () => {
         expect(scanner.silentMs()).to.be.greaterThan(0);
         await scanner.stop();
         expect(scanner.silentMs()).to.equal(0);
+    });
+    describe('a controller that was reset behind noble', () => {
+        // noble's HCI bindings keep their scan flags over a power loss and then answer a start from the stale flag.
+        function latching() {
+            const ctx = make();
+            const { noble } = ctx;
+            ctx.latched = false;
+            ctx.hardware = false; // what the controller really does
+            noble.startImpl = () => {
+                if (!ctx.latched) {
+                    ctx.latched = true;
+                    ctx.hardware = true;
+                }
+                return Promise.resolve();
+            };
+            const stop = noble.stopImpl;
+            noble.stopImpl = () => {
+                ctx.latched = false;
+                ctx.hardware = false;
+                return stop();
+            };
+            ctx.powerCycle = async () => {
+                noble.state = 'poweredOff';
+                noble.emit('stateChange', 'poweredOff');
+                await sleep(10);
+                ctx.hardware = false; // the controller was reset
+                noble.state = 'poweredOn';
+                noble.emit('stateChange', 'poweredOn');
+                await sleep(60);
+            };
+            return ctx;
+        }
+
+        it('is made to scan again after a power loss', async () => {
+            const ctx = latching();
+            await ctx.scanner.start(noop);
+            expect(ctx.hardware).to.equal(true);
+            await ctx.powerCycle();
+            expect(ctx.scanner.isScanning()).to.equal(true);
+            expect(ctx.hardware).to.equal(true);
+        });
+
+        it('does not reset noble when the controller never went away', async () => {
+            const ctx = latching();
+            await ctx.scanner.start(noop);
+            await ctx.scanner.restart();
+            expect(ctx.noble.stopCalls).to.equal(1);
+        });
+
+        it('a start that completes while the controller is gone is not a running scan', async () => {
+            const ctx = latching();
+            let finish;
+            ctx.noble.startImpl = () =>
+                new Promise(resolve => {
+                    finish = resolve;
+                });
+            const started = ctx.scanner.start(noop);
+            await sleep(5);
+            ctx.noble.state = 'poweredOff';
+            ctx.noble.emit('stateChange', 'poweredOff');
+            finish();
+            await started.catch(noop);
+            expect(ctx.scanner.isScanning()).to.equal(false);
+        });
     });
 });

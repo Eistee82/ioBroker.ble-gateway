@@ -97,6 +97,10 @@ export class BleScanner {
     private lastAdvAt = 0;
     // Since when the scan has been down although it is wanted and not suspended (0 = not down).
     private downSince = 0;
+    // Counts the times the controller left poweredOn; a start that began before one is not trusted.
+    private powerLosses = 0;
+    // The controller was away: noble's bindings still believe in a scan the reset controller no longer runs.
+    private needsReset = false;
     private lastDiscoverErrorAt = 0;
     // Unusable peripherals since the last debug line.
     private discoverErrors = 0;
@@ -113,6 +117,10 @@ export class BleScanner {
             // controller errors) without telling us — bring it back if wanted.
             noble.on('scanStop', () => this.handleExternalScanStop());
             noble.on('stateChange', (s: string) => {
+                if (s !== 'poweredOn') {
+                    this.powerLosses++;
+                    this.needsReset = true;
+                }
                 if (s === 'poweredOn') {
                     this.reconcileInBackground();
                 } else if (this.scanning) {
@@ -403,6 +411,13 @@ export class BleScanner {
             );
         }
         this.clearTimer('retryTimer');
+        if (this.needsReset) {
+            // The bindings keep their scan flags over a power loss and would answer a start from them
+            // without sending anything; one stop clears them, so the start below reaches the controller.
+            this.needsReset = false;
+            await this.resetNoble();
+        }
+        const losses = this.powerLosses;
         this.onDiscover = (p: any): void => {
             // Runs inside noble's event emitter: nothing may escape from here.
             try {
@@ -419,6 +434,13 @@ export class BleScanner {
             await this.resetNoble();
             this.handleStartFailure(e instanceof Error ? e : new Error(String(e)));
             throw e;
+        }
+        if (this.powerLosses !== losses) {
+            // The controller went away while the start was under way: whatever it answered is stale.
+            // The poweredOn event reconciles again, after a reset.
+            this.detachDiscover();
+            this.needsReset = true;
+            throw new GatewayError('RADIO_UNAVAILABLE', 'Bluetooth adapter was lost while the scan started');
         }
         this.failedStarts = 0;
         this.failureReported = false;

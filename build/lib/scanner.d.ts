@@ -59,6 +59,8 @@ export declare class BleScanner {
     private scanStartedAt;
     private lastAdvAt;
     private downSince;
+    private powerLosses;
+    private needsReset;
     private lastDiscoverErrorAt;
     private discoverErrors;
     constructor(noble: any, log: MinimalLogger, timers: AdapterTimers, options?: ScannerOptions);
