@@ -129,9 +129,19 @@ describe('advertisement', () => {
         expect(normalizeFilter({ manufacturerId: 65535 })).to.deep.equal({ manufacturerId: 65535 });
     });
 
-    it('normalizeFilter: null fields count as absent', () => {
-        const f = { macs: null, namePrefixes: null, serviceUuids: null, manufacturerId: null };
+    it('normalizeFilter: null array fields count as absent', () => {
+        const f = { macs: null, namePrefixes: null, serviceUuids: null };
         expect(normalizeFilter(f)).to.deep.equal({});
+    });
+
+    it('normalizeFilter: manufacturerId null is invalid, not absent', () => {
+        invalid({ manufacturerId: null }, 'filter.manufacturerId must be an integer between 0 and 65535');
+    });
+
+    it('normalizeFilter: namePrefixes elements must be strings or finite numbers', () => {
+        for (const v of [{ toString: 1 }, null, true, [1], NaN, Infinity]) {
+            invalid({ namePrefixes: [v] }, 'filter.namePrefixes must be an array of strings');
+        }
     });
 
     it('normalizeFilter drops unknown keys and shares no array with its input', () => {

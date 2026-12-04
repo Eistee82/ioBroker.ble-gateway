@@ -66,7 +66,8 @@ function stringArray(value, field, coerce) {
     if (value === undefined || value === null) {
         return undefined;
     }
-    if (!Array.isArray(value) || (!coerce && value.some(v => typeof v !== 'string'))) {
+    const valid = (v) => typeof v === 'string' || (coerce && typeof v === 'number' && Number.isFinite(v));
+    if (!Array.isArray(value) || !value.every(valid)) {
         throw new errors_1.GatewayError('INVALID_ARGUMENT', `filter.${field} must be an array of strings`);
     }
     return value.map(v => (coerce ? String(v) : v));
@@ -99,7 +100,7 @@ function normalizeFilter(f) {
         out.serviceUuids = serviceUuids;
     }
     const id = raw.manufacturerId;
-    if (id !== undefined && id !== null) {
+    if (id !== undefined) {
         if (typeof id !== 'number' || !Number.isInteger(id) || id < 0 || id > 65535) {
             throw new errors_1.GatewayError('INVALID_ARGUMENT', 'filter.manufacturerId must be an integer between 0 and 65535');
         }

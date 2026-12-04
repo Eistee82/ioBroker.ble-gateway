@@ -79,7 +79,9 @@ function stringArray(value: unknown, field: string, coerce: boolean): string[] |
     if (value === undefined || value === null) {
         return undefined;
     }
-    if (!Array.isArray(value) || (!coerce && value.some(v => typeof v !== 'string'))) {
+    const valid = (v: unknown): boolean =>
+        typeof v === 'string' || (coerce && typeof v === 'number' && Number.isFinite(v));
+    if (!Array.isArray(value) || !value.every(valid)) {
         throw new GatewayError('INVALID_ARGUMENT', `filter.${field} must be an array of strings`);
     }
     return value.map(v => (coerce ? String(v) : v));
@@ -113,7 +115,7 @@ export function normalizeFilter(f: unknown): BleFilter {
         out.serviceUuids = serviceUuids;
     }
     const id = raw.manufacturerId;
-    if (id !== undefined && id !== null) {
+    if (id !== undefined) {
         if (typeof id !== 'number' || !Number.isInteger(id) || id < 0 || id > 65535) {
             throw new GatewayError('INVALID_ARGUMENT', 'filter.manufacturerId must be an integer between 0 and 65535');
         }
