@@ -7,7 +7,7 @@ import type { AdapterTimers } from './lib/timers';
 import { isEmptyFilter, matchesPrefix, normalizeFilter, parsePrefixes } from './lib/advertisement';
 import { SubscriptionRegistry } from './lib/subscriptions';
 import { RadioSupervisor } from './lib/radio-supervisor';
-import { MAX_DIAG_MS, type DiagScanDevice, type RadioMethod } from './lib/radio-protocol';
+import { INTERNAL_OWNER, MAX_DIAG_MS, type DiagScanDevice, type RadioMethod } from './lib/radio-protocol';
 import { bluetoothControllerUsers, claimBluetoothController, usedBySuffix } from './lib/used-resources';
 
 interface HciAdapterInfo {
@@ -514,7 +514,10 @@ class BleGatewayAdapter extends Adapter {
     // ---- GATT proxy -------------------------------------------------------
 
     private async handleGatt(obj: ioBroker.Message): Promise<void> {
-        const owner = this.subscriberIdFrom(obj.from);
+        const owner = this.ownerFrom(obj);
+        if (owner === undefined) {
+            return;
+        }
         const msg = (obj.message || {}) as Record<string, unknown>;
         const call = <T>(method: RadioMethod): Promise<T> => this.radio.request<T>(method, owner, msg);
         try {
@@ -570,13 +573,30 @@ class BleGatewayAdapter extends Adapter {
         return from.startsWith(ALIVE_PREFIX) ? from.slice(ALIVE_PREFIX.length) : from;
     }
 
+    // The owner of subscriptions and connections of a message, or undefined (the sender is refused and,
+    // if it waits, told so). Nobody may act as the gateway itself or put a wildcard into a state pattern.
+    private ownerFrom(obj: ioBroker.Message): string | undefined {
+        const from: unknown = obj.from;
+        const owner = typeof from === 'string' ? this.subscriberIdFrom(from) : '';
+        if (owner && owner !== INTERNAL_OWNER && !/[*\s]/.test(owner)) {
+            return owner;
+        }
+        const text = `sender ${String(from)} cannot own subscriptions or connections`;
+        this.log.debug(`${String(obj.command)}: ${text}`);
+        this.reply(obj, toErrorPayload(new GatewayError('INVALID_ARGUMENT', text)));
+        return undefined;
+    }
+
     private async handleSubscribe(obj: ioBroker.Message): Promise<void> {
+        const subscriberId = this.ownerFrom(obj);
+        if (subscriberId === undefined) {
+            return;
+        }
         const msg = (obj.message as SubscribePayload) || ({} as SubscribePayload);
         if (!msg.subscriptionId) {
             this.reply(obj, toErrorPayload(new GatewayError('INVALID_ARGUMENT', 'subscriptionId is required')));
             return;
         }
-        const subscriberId = this.subscriberIdFrom(obj.from);
         let filter: BleFilter;
         try {
             filter = normalizeFilter(msg.filter);
@@ -631,7 +651,10 @@ class BleGatewayAdapter extends Adapter {
     }
 
     private async handleUnsubscribe(obj: ioBroker.Message): Promise<void> {
-        const subscriberId = this.subscriberIdFrom(obj.from);
+        const subscriberId = this.ownerFrom(obj);
+        if (subscriberId === undefined) {
+            return;
+        }
         const msg = (obj.message as UnsubscribePayload) || {};
         if (msg.subscriptionId) {
             const key = `${subscriberId}::${msg.subscriptionId}`;
@@ -676,7 +699,7 @@ class BleGatewayAdapter extends Adapter {
             const wanted = msg.hciDevice !== undefined && msg.hciDevice !== '' ? msg.hciDevice : this.config.hciDevice;
             await this.checkDiagController(wanted);
             await this.startRadio();
-            const found = await this.radio.request<DiagScanDevice[]>('diagScan', 'adapter', { ms });
+            const found = await this.radio.request<DiagScanDevice[]>('diagScan', INTERNAL_OWNER, { ms });
             const list = found.filter(d => matchesPrefix(d.localName, prefixes)).sort((a, b) => b.rssi - a.rssi);
             this.reply(obj, list);
         } catch (e) {

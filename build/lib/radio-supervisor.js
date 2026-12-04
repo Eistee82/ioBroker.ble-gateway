@@ -179,7 +179,7 @@ class RadioSupervisor {
             // Nobody needs a scan: do not start the process; a running one gets the empty list when it is ready.
             return false;
         }
-        const result = await this.request('setFilters', 'adapter', { filters });
+        const result = await this.request('setFilters', radio_protocol_1.INTERNAL_OWNER, { filters });
         return !!result?.scanning;
     }
     isReady() {
@@ -600,7 +600,7 @@ class RadioSupervisor {
         if (child.filtersSent === JSON.stringify(this.filters)) {
             return;
         }
-        this.request('setFilters', 'adapter', { filters: this.filters }).catch(e => {
+        this.request('setFilters', radio_protocol_1.INTERNAL_OWNER, { filters: this.filters }).catch(e => {
             this.log.debug(`Sending the filters to the radio process failed: ${errorText(e)}`);
         });
     }

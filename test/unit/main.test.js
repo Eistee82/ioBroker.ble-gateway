@@ -164,6 +164,43 @@ describe('adapter (main.ts) with a stub of js-controller', () => {
         });
     });
 
+    describe('senders that cannot own subscriptions or connections', () => {
+        const sub = { subscriptionId: 's', filter: { macs: ['11:22:33:44:55:66'] } };
+
+        it('are rejected with INVALID_ARGUMENT and nothing is registered, watched or sent', async () => {
+            for (const from of ['system.adapter.adapter', 'adapter', 'system.adapter.*', 'x *', 'system.adapter.a b.0', '']) {
+                for (const [command, message] of [
+                    ['subscribe', sub],
+                    ['unsubscribe', {}],
+                    ['gattConnect', { address: 'aa:bb:cc:dd:ee:ff' }],
+                    ['gattDisconnect', { connectionId: 'gatt1' }],
+                ]) {
+                    const res = await request(command, message, from);
+                    expect(res.code, `${command} from "${from}"`).to.equal('INVALID_ARGUMENT');
+                    expect(res.error).to.equal(`sender ${from} cannot own subscriptions or connections`);
+                }
+            }
+            expect(adapter.watched).to.deep.equal([]);
+            const status = await request('getStatus', {});
+            expect(status.subscribers).to.equal(0);
+            expect(status.radio.state).to.equal('stopped');
+        });
+
+        it('get no answer without a callback; getStatus stays open to every sender', async () => {
+            const before = adapter.sent.length;
+            await adapter.options.message({ command: 'subscribe', message: sub, from: 'adapter' });
+            expect(adapter.sent.length).to.equal(before);
+            expect((await request('getStatus', {}, 'adapter')).subscribers).to.equal(0);
+        });
+
+        it('a normal sender still works', async () => {
+            const res = await request('subscribe', sub, 'system.adapter.x.0');
+            expect(res.ok).to.equal(true);
+            expect(adapter.watched).to.deep.equal(['system.adapter.x.0.alive']);
+            expect((await request('getStatus', {})).subscribers).to.equal(1);
+        });
+    });
+
     describe('a subscriber that dies while the gateway unloads', () => {
         it('raises no unhandled rejection', async function () {
             this.timeout(10000);

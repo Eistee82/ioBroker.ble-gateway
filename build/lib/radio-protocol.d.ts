@@ -58,6 +58,8 @@ export interface SetFiltersPayload {
 export interface SetFiltersResult {
     scanning: boolean;
 }
+/** The owner of the gateway's own requests to the radio process; no message sender may ever be this owner. */
+export declare const INTERNAL_OWNER = "adapter";
 /** The longest diagnostic scan; a longer request is shortened to this. */
 export declare const MAX_DIAG_MS = 600000;
 /** Payload of `diagScan`. */

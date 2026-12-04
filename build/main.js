@@ -465,7 +465,10 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
     }
     // ---- GATT proxy -------------------------------------------------------
     async handleGatt(obj) {
-        const owner = this.subscriberIdFrom(obj.from);
+        const owner = this.ownerFrom(obj);
+        if (owner === undefined) {
+            return;
+        }
         const msg = (obj.message || {});
         const call = (method) => this.radio.request(method, owner, msg);
         try {
@@ -522,13 +525,29 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
     subscriberIdFrom(from) {
         return from.startsWith(ALIVE_PREFIX) ? from.slice(ALIVE_PREFIX.length) : from;
     }
+    // The owner of subscriptions and connections of a message, or undefined (the sender is refused and,
+    // if it waits, told so). Nobody may act as the gateway itself or put a wildcard into a state pattern.
+    ownerFrom(obj) {
+        const from = obj.from;
+        const owner = typeof from === 'string' ? this.subscriberIdFrom(from) : '';
+        if (owner && owner !== radio_protocol_1.INTERNAL_OWNER && !/[*\s]/.test(owner)) {
+            return owner;
+        }
+        const text = `sender ${String(from)} cannot own subscriptions or connections`;
+        this.log.debug(`${String(obj.command)}: ${text}`);
+        this.reply(obj, (0, errors_1.toErrorPayload)(new errors_1.GatewayError('INVALID_ARGUMENT', text)));
+        return undefined;
+    }
     async handleSubscribe(obj) {
+        const subscriberId = this.ownerFrom(obj);
+        if (subscriberId === undefined) {
+            return;
+        }
         const msg = obj.message || {};
         if (!msg.subscriptionId) {
             this.reply(obj, (0, errors_1.toErrorPayload)(new errors_1.GatewayError('INVALID_ARGUMENT', 'subscriptionId is required')));
             return;
         }
-        const subscriberId = this.subscriberIdFrom(obj.from);
         let filter;
         try {
             filter = (0, advertisement_1.normalizeFilter)(msg.filter);
@@ -581,7 +600,10 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
         this.reply(obj, { ok: true, controller: this.radio.controllerInfo() });
     }
     async handleUnsubscribe(obj) {
-        const subscriberId = this.subscriberIdFrom(obj.from);
+        const subscriberId = this.ownerFrom(obj);
+        if (subscriberId === undefined) {
+            return;
+        }
         const msg = obj.message || {};
         if (msg.subscriptionId) {
             const key = `${subscriberId}::${msg.subscriptionId}`;
@@ -619,7 +641,7 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
             const wanted = msg.hciDevice !== undefined && msg.hciDevice !== '' ? msg.hciDevice : this.config.hciDevice;
             await this.checkDiagController(wanted);
             await this.startRadio();
-            const found = await this.radio.request('diagScan', 'adapter', { ms });
+            const found = await this.radio.request('diagScan', radio_protocol_1.INTERNAL_OWNER, { ms });
             const list = found.filter(d => (0, advertisement_1.matchesPrefix)(d.localName, prefixes)).sort((a, b) => b.rssi - a.rssi);
             this.reply(obj, list);
         }

@@ -17,6 +17,7 @@ import type { WireAdvertisement } from './advertisement';
 import { GATEWAY_STOPPING, GatewayError, RADIO_RESTARTING, RADIO_RESTART_ABORTED, fromErrorPayload } from './errors';
 import {
     HEARTBEAT_TIMEOUT_MS,
+    INTERNAL_OWNER,
     MAX_DIAG_MS,
     POWER_LOSS_RESTART_MS,
     READY_WAIT_MS,
@@ -267,7 +268,7 @@ export class RadioSupervisor {
             // Nobody needs a scan: do not start the process; a running one gets the empty list when it is ready.
             return false;
         }
-        const result = await this.request<SetFiltersResult | undefined>('setFilters', 'adapter', { filters });
+        const result = await this.request<SetFiltersResult | undefined>('setFilters', INTERNAL_OWNER, { filters });
         return !!result?.scanning;
     }
 
@@ -709,7 +710,7 @@ export class RadioSupervisor {
         if (child.filtersSent === JSON.stringify(this.filters)) {
             return;
         }
-        this.request('setFilters', 'adapter', { filters: this.filters }).catch(e => {
+        this.request('setFilters', INTERNAL_OWNER, { filters: this.filters }).catch(e => {
             this.log.debug(`Sending the filters to the radio process failed: ${errorText(e)}`);
         });
     }
