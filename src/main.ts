@@ -1,35 +1,13 @@
-import { Adapter, EXIT_CODES, type AdapterOptions } from '@iobroker/adapter-core';
+import { Adapter, type AdapterOptions } from '@iobroker/adapter-core';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import type {
-    BleFilter,
-    BleGatewayAdapterConfig,
-    ControllerInfo,
-    GattCharPayload,
-    GattConnectPayload,
-    GattDescriptorPayload,
-    GattDescriptorWritePayload,
-    GattDisconnectPayload,
-    GattSubscribePayload,
-    GattWritePayload,
-    SubscribePayload,
-    Subscription,
-    UnsubscribePayload,
-} from './types';
-import { BleScanner, type Advertisement } from './lib/scanner';
-import { GatewayError } from './lib/errors';
+import type { BleFilter, BleGatewayAdapterConfig, SubscribePayload, UnsubscribePayload } from './types';
+import { GatewayError, toErrorPayload } from './lib/errors';
 import { readHciInfos } from './lib/hci-info';
 import type { AdapterTimers } from './lib/timers';
-import { GattProxy } from './lib/gatt-proxy';
-import { applyNobleHciPatch } from './lib/noble-hci-patch';
-import {
-    isEmptyFilter,
-    matchesFilter,
-    matchesPrefix,
-    normalizeFilter,
-    parsePrefixes,
-    toPacket,
-    toWire,
-} from './lib/advertisement';
+import { isEmptyFilter, matchesPrefix, normalizeFilter, parsePrefixes } from './lib/advertisement';
+import { SubscriptionRegistry } from './lib/subscriptions';
+import { RadioSupervisor } from './lib/radio-supervisor';
+import type { DiagScanDevice, RadioMethod } from './lib/radio-protocol';
 import { bluetoothControllerUsers, claimBluetoothController, usedBySuffix } from './lib/used-resources';
 
 interface HciAdapterInfo {
@@ -45,12 +23,8 @@ interface HciAdapterEntry {
 const MAC_RE = /^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$/i;
 const ALIVE_PREFIX = 'system.adapter.';
 const ALIVE_SUFFIX = '.alive';
-// A peripheral seen this recently can be connected without scanning for it first.
-const PERIPHERAL_FRESH_MS = 30000;
-// A running scan without a single advertisement for this long is restarted.
-const SCAN_SILENCE_MS = 60000;
-// A controller that stays lost this long makes the adapter restart itself.
-const POWER_LOSS_RESTART_MS = 15000;
+// The `lastSent` tables of the subscriptions are pruned at this interval.
+const PRUNE_INTERVAL_MS = 30000;
 const GATT_COMMANDS = new Set([
     'gattConnect',
     'gattSubscribe',
@@ -186,36 +160,27 @@ async function listHciAdapters(timers: AdapterTimers): Promise<HciAdapterInfo[]>
     return out;
 }
 
+const errorText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
 class BleGatewayAdapter extends Adapter {
     declare public config: BleGatewayAdapterConfig;
 
-    private noble: any = null;
-    private scanner: BleScanner | null = null;
-    private currentHci = -1;
-    // Pending wait for noble's `poweredOn`, shared by concurrent ensureNoble() callers.
-    private poweringOn: Promise<void> | null = null;
     private stopping = false;
-    // Recovery of a lost controller (see handlePowerState).
-    private wasPoweredOn = false;
-    private powerLossTimer: ioBroker.Timeout | undefined;
-    private sawAdvertisement = false;
-    private scanRestartedAt = 0;
-
-    // key = `${subscriberId}::${subscriptionId}`
-    private subscriptions: Map<string, Subscription> = new Map();
-    // subscriberIds whose `.alive` foreign state we currently watch
-    private watchedAlive: Set<string> = new Set();
-    // Active diagnostic-scan collector (admin "scan" button); null when idle.
-    private diag: Map<string, { address: string; localName: string; rssi: number }> | null = null;
-
-    // GATT connections on behalf of other instances.
-    private readonly gatt: GattProxy;
-    // Last noble peripheral object and time seen, per lowercased MAC (for gattConnect).
-    private readonly peripherals = new Map<string, { peripheral: any; lastSeen: number }>();
-    // gattConnect calls waiting for a device to advertise, per lowercased MAC.
-    private readonly discoveries = new Map<string, Set<(peripheral: any) => void>>();
+    private readonly registry = new SubscriptionRegistry();
+    private readonly radio: RadioSupervisor;
+    // The controller the radio process was started for (the first start fixes it).
+    private radioControllerSet = false;
+    private radioController: number | string | undefined;
+    // The controller that was announced as used (js-controller 8).
+    private claimedHci = -1;
     private pruneTimer: ioBroker.Interval | undefined;
-    private scanSilenceWarned = false;
+    // subscriberIds whose `.alive` foreign state we currently watch
+    private readonly watchedAlive = new Set<string>();
+    // A diagnostic scan (admin "scan" button) is running.
+    private diagRunning = false;
+    // Last values written to info.connection / info.connections.
+    private shownConnection: boolean | undefined;
+    private shownConnections: number | undefined;
 
     public constructor(options: Partial<AdapterOptions> = {}) {
         super({
@@ -226,7 +191,7 @@ class BleGatewayAdapter extends Adapter {
             stateChange: (id, state) => this.onStateChange(id, state),
             ready: () => this.onReady(),
         });
-        this.gatt = new GattProxy({
+        this.radio = new RadioSupervisor({
             // this.log is only set once the adapter has connected — resolve it per call.
             log: {
                 info: m => this.log.info(m),
@@ -234,17 +199,32 @@ class BleGatewayAdapter extends Adapter {
                 error: m => this.log.error(m),
                 debug: m => this.log.debug(m),
             },
-            timers: this,
-            findPeripheral: (address, timeoutMs) => this.findPeripheral(address, timeoutMs),
-            suspendScan: () => this.scanner?.suspend() ?? Promise.resolve(),
-            resumeScan: () => this.scanner?.resume() ?? Promise.resolve(),
-            send: (instance, command, message) => this.sendTo(instance, command, message),
-            onChange: () => {
-                if (!this.stopping) {
-                    void this.setStateAsync('info.connections', this.gatt.size, true).catch(() => undefined);
+            timers: this.radioTimers(),
+            title: `io.${this.namespace}.radio`,
+            resolveHci: value => this.resolveHci(value),
+            debug: () => this.log.level === 'debug' || this.log.level === 'silly',
+            onAds: ads => {
+                for (const ad of ads) {
+                    for (const { subscriberId, packet } of this.registry.route(ad)) {
+                        // Fire-and-forget push; no callback. The subscriber handles 'blePacket'.
+                        this.sendTo(subscriberId, 'blePacket', packet);
+                    }
                 }
             },
+            onPush: (to, command, message) => this.sendTo(to, command, message),
+            onChange: () => this.showRadioStates(),
         });
+    }
+
+    // The adapter's own timers refuse to start during unload (setTimeout warns and returns nothing),
+    // but stopping the radio process needs its kill timer exactly then.
+    private radioTimers(): AdapterTimers {
+        return {
+            setTimeout: (cb, ms) =>
+                this.stopping ? (setTimeout(cb, ms) as unknown as ioBroker.Timeout) : this.setTimeout(cb, ms),
+            clearTimeout: timer => this.clearTimeout(timer),
+            delay: ms => this.delay(ms),
+        };
     }
 
     private async onReady(): Promise<void> {
@@ -252,15 +232,18 @@ class BleGatewayAdapter extends Adapter {
         await this.setStateAsync('info.subscribers', 0, true);
         await this.setStateAsync('info.subscriptions', '[]', true);
         await this.setStateAsync('info.connections', 0, true);
+        this.shownConnection = false;
+        this.shownConnections = 0;
 
-        if (process.platform !== 'linux' && process.platform !== 'darwin') {
+        if (process.platform !== 'linux') {
             this.log.warn(
-                `BLE scanning requires Linux (BlueZ) or macOS. Current platform: ${process.platform}. ` +
+                `BLE scanning requires Linux (BlueZ). Current platform: ${process.platform}. ` +
                     `The gateway stays up but cannot open a controller here.`,
             );
         }
-        // Intentionally do NOT open the controller here. noble is initialised
-        // lazily on the first subscribe, so with no subscribers no port is opened.
+        this.pruneTimer = this.setInterval(() => this.registry.prune(Date.now()), PRUNE_INTERVAL_MS);
+        // Intentionally do NOT start the radio process here. It starts lazily on the
+        // first subscribe, so with no subscribers no Bluetooth port is opened.
         this.log.info('ble-gateway ready — waiting for subscribers (no BLE port opened until first subscribe).');
     }
 
@@ -270,10 +253,6 @@ class BleGatewayAdapter extends Adapter {
             this.clearInterval(this.pruneTimer);
             this.pruneTimer = undefined;
         }
-        if (this.powerLossTimer) {
-            this.clearTimeout(this.powerLossTimer);
-            this.powerLossTimer = undefined;
-        }
         const finish = (): void => {
             try {
                 cb();
@@ -281,10 +260,8 @@ class BleGatewayAdapter extends Adapter {
                 // ignore
             }
         };
-        // Stop the scan first, so the GATT pause ending in disconnectAll() does not restart it.
-        void Promise.resolve(this.scanner?.stop())
-            .catch(() => undefined)
-            .then(() => this.gatt.disconnectAll())
+        void this.radio
+            .stop()
             .catch(() => undefined)
             .finally(finish);
     }
@@ -300,185 +277,84 @@ class BleGatewayAdapter extends Adapter {
         }
     }
 
+    // info.connection: the radio process is ready and the controller is on.
+    private showRadioStates(): void {
+        if (this.stopping) {
+            return;
+        }
+        const connection = this.radio.isReady();
+        if (connection !== this.shownConnection) {
+            this.shownConnection = connection;
+            void this.setStateAsync('info.connection', connection, true).catch(() => undefined);
+        }
+        const connections = this.radio.connections().length;
+        if (connections !== this.shownConnections) {
+            this.shownConnections = connections;
+            void this.setStateAsync('info.connections', connections, true).catch(() => undefined);
+        }
+    }
+
     // Forget everything an instance had: subscriptions and GATT connections.
     private async dropClient(clientId: string): Promise<void> {
-        if (this.hasSubscriber(clientId)) {
+        if (this.registry.hasSubscriber(clientId)) {
             this.log.info(`Subscriber ${clientId} is no longer alive — dropping its subscriptions`);
             await this.removeSubscriptionsFor(clientId);
         }
-        const closed = await this.gatt.dropOwner(clientId);
+        const closed = await this.dropOwner(clientId);
         if (closed) {
             this.log.info(`${clientId} is no longer alive — closed its ${closed} GATT connection(s)`);
         }
         await this.maybeUnwatch(clientId);
     }
 
-    // ---- noble / scanner lifecycle ---------------------------------------
-
-    // Create noble for `hciId` (once per process) and wait until the controller
-    // is powered on. Safe to call concurrently: every caller resolves only after
-    // `poweredOn`, not merely after the noble instance exists.
-    private async ensureNoble(hciId: number): Promise<void> {
-        if (this.noble && this.currentHci !== hciId) {
-            // The @stoprocent/noble HCI binding holds native socket state that
-            // cannot be cleanly reset in-process. Switching controllers requires
-            // a process restart.
-            throw new Error(
-                `Cannot switch to hci${hciId} in-process — please restart the adapter to apply the change.`,
-            );
-        }
-
-        if (!this.noble) {
-            const nobleModule = require('@stoprocent/noble');
-            this.patchNoble();
-            // `deviceId` reaches noble's HCI layer directly; the NOBLE_HCI_DEVICE_ID
-            // environment variable is only its fallback (and would not suit compact mode).
-            this.noble = nobleModule.withBindings('hci', { deviceId: hciId });
-            this.currentHci = hciId;
-            void claimBluetoothController(this, hciId);
-            this.noble.on?.('stateChange', (state: string) => this.handlePowerState(state));
-            this.scanner = new BleScanner(
-                this.noble,
-                {
-                    info: m => this.log.info(m),
-                    warn: m => this.log.warn(m),
-                    error: m => this.log.error(m),
-                    debug: m => this.log.debug(m),
-                },
-                this,
-            );
-            // Forget peripherals not seen for a while (random addresses rotate,
-            // so the cache would otherwise grow forever).
-            this.pruneTimer = this.setInterval(() => {
-                const limit = Date.now() - 2 * PERIPHERAL_FRESH_MS;
-                for (const [address, entry] of this.peripherals) {
-                    if (entry.lastSeen < limit) {
-                        this.peripherals.delete(address);
-                    }
-                }
-                this.checkScanAlive();
-            }, PERIPHERAL_FRESH_MS);
-        }
-
-        const scanner = this.scanner!;
-        if (scanner.isPoweredOn()) {
-            return;
-        }
-        // Not (or no longer) powered on: wait. A failed wait is not cached, so
-        // the next caller waits again instead of passing an unpowered controller.
-        if (!this.poweringOn) {
-            this.poweringOn = scanner
-                .waitPoweredOn(15000)
-                .then(() => this.log.info(`Bluetooth controller hci${hciId} powered on`))
-                .finally(() => {
-                    this.poweringOn = null;
-                });
-        }
-        await this.poweringOn;
-    }
-
-    // Start scanning if not already running. Caller must have called ensureNoble.
-    // No isScanning() shortcut here: a stop may still be queued in the scanner,
-    // and start() is a no-op anyway when the scan is already running.
-    private async ensureScanning(): Promise<void> {
-        if (!this.scanner) {
-            throw new Error('BLE not initialised');
-        }
-        await this.scanner.start((adv, peripheral) => this.handleAdvertisement(adv, peripheral));
-    }
-
-    // Anything that needs advertisements right now: subscribers, the
-    // diagnostic scan, or a gattConnect waiting for its device to show up.
-    private needsScan(): boolean {
-        return this.subscriptions.size > 0 || !!this.diag || this.discoveries.size > 0;
-    }
-
-    // Stop scanning when nothing needs the controller any more. Not gated on
-    // isScanning(): a start may still be pending, and stop() is queued behind it.
-    private async maybeStopScanning(): Promise<void> {
-        if (!this.needsScan() && this.scanner) {
-            await this.scanner.stop();
-            await this.setStateAsync('info.connection', false, true);
+    // Closes the GATT connections of an owner (also one still being set up); never rejects.
+    private async dropOwner(owner: string): Promise<number> {
+        try {
+            const r = await this.radio.request<{ closed?: number } | undefined>('dropOwner', owner, {});
+            return r?.closed ?? 0;
+        } catch (e) {
+            this.log.debug(`dropOwner ${owner} failed: ${errorText(e)}`);
+            return 0;
         }
     }
 
-    // Resolve the configured (or given) controller to its current hciX id.
-    private async resolveController(value: number | string | undefined = this.config.hciDevice): Promise<number> {
-        // Once noble runs on the configured controller, do not probe the HCI
-        // devices again: the probe opens raw sockets next to noble's and takes
-        // ~2 s — too much for every gattConnect and subscribe.
-        if (this.noble && this.currentHci >= 0 && String(value) === String(this.config.hciDevice)) {
-            return this.currentHci;
-        }
-        const hci = await resolveHciId(this, value);
+    // ---- radio process ----------------------------------------------------
+
+    // The controller a configured value (MAC or index) currently has, without announcing it.
+    private async lookupHci(value: number | string | undefined): Promise<number> {
+        const wanted = value ?? this.config.hciDevice;
+        const hci = await resolveHciId(this, wanted);
         if (hci < 0) {
             const adapters = await readHciAdapters(this);
-            throw new Error(
-                `Configured controller ${String(value)} not present. ` +
+            throw new GatewayError(
+                'RADIO_UNAVAILABLE',
+                `Configured controller ${String(wanted)} not present. ` +
                     `Available: ${adapters.map(a => `hci${a.id}=${a.address || '?'}`).join(', ') || 'none'}`,
             );
         }
         return hci;
     }
 
-    // Resolve the controller and make sure noble runs (powered on) on it.
-    private async openController(value?: number | string): Promise<number> {
-        const hci = await this.resolveController(value);
-        await this.ensureNoble(hci);
+    // Called by the supervisor at every start of the radio process, so a MAC is resolved again after a restart.
+    private async resolveHci(value: number | string | undefined): Promise<number> {
+        const hci = await this.lookupHci(value);
+        if (hci !== this.claimedHci) {
+            this.claimedHci = hci;
+            void claimBluetoothController(this, hci);
+        }
         return hci;
     }
 
-    // The noble peripheral for a MAC: from the cache if seen recently, otherwise
-    // scan until the device advertises (or the timeout hits).
-    private findPeripheral(address: string, timeoutMs: number): Promise<any> {
-        const cached = this.peripherals.get(address);
-        if (cached && Date.now() - cached.lastSeen < PERIPHERAL_FRESH_MS) {
-            return Promise.resolve(cached.peripheral);
+    // Starts the radio process (once); the first call fixes the controller.
+    private async startRadio(value?: number | string): Promise<void> {
+        if (!this.radioControllerSet) {
+            this.radioControllerSet = true;
+            this.radioController = value ?? this.config.hciDevice;
         }
-        return new Promise((resolve, reject) => {
-            let waiters = this.discoveries.get(address);
-            if (!waiters) {
-                waiters = new Set();
-                this.discoveries.set(address, waiters);
-            }
-            const own: { timer?: ioBroker.Timeout; waiter?: (peripheral: any) => void } = {};
-            const done = (): void => {
-                this.clearTimeout(own.timer);
-                if (own.waiter) {
-                    waiters.delete(own.waiter);
-                }
-                if (!waiters.size && this.discoveries.get(address) === waiters) {
-                    this.discoveries.delete(address);
-                }
-                // Drop the scan again if only this discovery wanted it.
-                void this.maybeStopScanning().catch(() => undefined);
-            };
-            own.waiter = (peripheral: any): void => {
-                done();
-                resolve(peripheral);
-            };
-            own.timer = this.setTimeout(() => {
-                done();
-                reject(new Error(`${address} not seen within ${timeoutMs} ms`));
-            }, timeoutMs);
-            waiters.add(own.waiter);
-            this.ensureScanning().catch(e => {
-                done();
-                reject(e instanceof Error ? e : new Error(String(e)));
-            });
-        });
+        await this.radio.start(this.radioController);
     }
 
     // ---- subscriptions ----------------------------------------------------
-
-    private hasSubscriber(subscriberId: string): boolean {
-        for (const sub of this.subscriptions.values()) {
-            if (sub.subscriberId === subscriberId) {
-                return true;
-            }
-        }
-        return false;
-    }
 
     private async watchAlive(subscriberId: string): Promise<void> {
         if (this.watchedAlive.has(subscriberId)) {
@@ -488,13 +364,13 @@ class BleGatewayAdapter extends Adapter {
         try {
             await this.subscribeForeignStatesAsync(`${ALIVE_PREFIX}${subscriberId}${ALIVE_SUFFIX}`);
         } catch (e) {
-            this.log.debug(`watchAlive ${subscriberId}: ${(e as Error).message}`);
+            this.log.debug(`watchAlive ${subscriberId}: ${errorText(e)}`);
         }
     }
 
     // Stop watching an instance once it has neither subscriptions nor GATT connections.
     private async maybeUnwatch(clientId: string): Promise<void> {
-        if (!this.hasSubscriber(clientId) && !this.gatt.hasOwner(clientId)) {
+        if (!this.registry.hasSubscriber(clientId) && !this.radio.hasOwner(clientId)) {
             await this.unwatchAlive(clientId);
         }
     }
@@ -511,166 +387,54 @@ class BleGatewayAdapter extends Adapter {
         }
     }
 
-    private async removeSubscriptionsFor(subscriberId: string): Promise<void> {
-        let removed = 0;
-        for (const [key, sub] of this.subscriptions) {
-            if (sub.subscriberId === subscriberId) {
-                this.subscriptions.delete(key);
-                removed++;
-            }
+    // Tells the radio process the filters that are left; failures are only logged.
+    private async syncFilters(): Promise<void> {
+        try {
+            await this.radio.setFilters(this.registry.filters());
+        } catch (e) {
+            this.log.debug(`Updating the filters of the radio process failed: ${errorText(e)}`);
         }
-        if (removed) {
+    }
+
+    private async removeSubscriptionsFor(subscriberId: string): Promise<void> {
+        if (this.registry.removeFor(subscriberId)) {
             await this.maybeUnwatch(subscriberId);
             await this.updateInfoStates();
-            await this.maybeStopScanning();
+            await this.syncFilters();
         }
     }
 
     private async updateInfoStates(): Promise<void> {
-        const subscribers = new Set<string>();
-        const list: { subscriber: string; subscriptionId: string; filter: BleFilter }[] = [];
-        for (const sub of this.subscriptions.values()) {
-            subscribers.add(sub.subscriberId);
-            list.push({ subscriber: sub.subscriberId, subscriptionId: sub.subscriptionId, filter: sub.filter });
-        }
-        await this.setStateAsync('info.subscribers', subscribers.size, true);
-        await this.setStateAsync('info.subscriptions', JSON.stringify(list), true);
-    }
-
-    private controllerInfo(): ControllerInfo {
-        return {
-            hciId: this.currentHci,
-            powerState: this.scanner?.getPowerState() ?? 'unknown',
-            scanning: this.scanner?.isScanning() ?? false,
-        };
-    }
-
-    // ---- advertisement matching & delivery --------------------------------
-
-    // A controller can drop off while in use: USB dongles re-enumerate after a
-    // firmware hang, often under a new hciX. noble cannot re-open a controller
-    // in-process, so if it stays lost the adapter restarts itself — and on
-    // start resolves the configured MAC to its current hciX again.
-    private handlePowerState(state: string): void {
-        if (state === 'poweredOn') {
-            this.wasPoweredOn = true;
-            if (this.powerLossTimer) {
-                this.clearTimeout(this.powerLossTimer);
-                this.powerLossTimer = undefined;
-                this.log.info(`Bluetooth controller hci${this.currentHci} is back`);
-            }
-            return;
-        }
-        if (!this.wasPoweredOn || this.powerLossTimer || this.stopping) {
-            return;
-        }
-        this.log.warn(
-            `Bluetooth controller hci${this.currentHci} is ${state} — restarting the adapter ` +
-                `if it is not back within ${POWER_LOSS_RESTART_MS / 1000} s`,
-        );
-        void this.setStateAsync('info.connection', false, true).catch(() => undefined);
-        this.powerLossTimer = this.setTimeout(() => {
-            this.powerLossTimer = undefined;
-            void this.restartForController(`controller hci${this.currentHci} is ${state}`);
-        }, POWER_LOSS_RESTART_MS);
-    }
-
-    private async restartForController(reason: string): Promise<void> {
-        if (this.stopping) {
-            return;
-        }
-        let moved = '';
-        try {
-            const hci = await resolveHciId(this, this.config.hciDevice);
-            if (hci >= 0 && hci !== this.currentHci) {
-                moved = ` (${String(this.config.hciDevice)} is now hci${hci})`;
-            }
-        } catch {
-            // only for the message
-        }
-        if (this.stopping) {
-            return;
-        }
-        this.log.error(`Bluetooth ${reason}${moved} — restarting the adapter to open it again`);
-        if (typeof this.terminate === 'function') {
-            this.terminate(`Bluetooth ${reason}`, EXIT_CODES.START_IMMEDIATELY_AFTER_STOP);
-        }
-    }
-
-    // Watchdog: the controller can refuse "scan enable" while noble believes it
-    // scans — then nothing arrives at all, for every subscriber. Restart the
-    // scan; if that does not help either (and devices were seen before, so the
-    // air is not simply empty), restart the adapter.
-    private checkScanAlive(): void {
-        const silent = this.scanner?.silentMs() ?? 0;
-        if (silent < SCAN_SILENCE_MS || this.stopping) {
-            return;
-        }
-        if (this.scanRestartedAt && this.sawAdvertisement) {
-            void this.restartForController(`scan delivers no advertisements for ${Math.round(silent / 1000)} s`);
-            return;
-        }
-        this.scanRestartedAt = Date.now();
-        const msg = `No BLE advertisement for ${Math.round(silent / 1000)} s — restarting the scan`;
-        if (this.scanSilenceWarned) {
-            this.log.debug(msg);
-        } else {
-            this.log.warn(msg);
-            this.scanSilenceWarned = true;
-        }
-        void this.scanner?.restart().catch(e => this.log.debug(`Scan restart failed: ${(e as Error).message}`));
-    }
-
-    private handleAdvertisement(adv: Advertisement, peripheral: any): void {
-        this.scanSilenceWarned = false;
-        this.sawAdvertisement = true;
-        this.scanRestartedAt = 0;
-        if (peripheral) {
-            this.peripherals.set(adv.address, { peripheral, lastSeen: Date.now() });
-            const waiters = this.discoveries.get(adv.address);
-            if (waiters) {
-                for (const waiter of [...waiters]) {
-                    waiter(peripheral);
-                }
-            }
-        }
-        if (this.diag) {
-            const prev = this.diag.get(adv.address);
-            if (!prev || (adv.localName && !prev.localName)) {
-                this.diag.set(adv.address, {
-                    address: adv.address,
-                    localName: adv.localName || '',
-                    rssi: adv.rssi,
-                });
-            }
-        }
-        if (!this.subscriptions.size) {
-            return;
-        }
-        const now = Date.now();
-        const wire = toWire(adv, now);
-        for (const sub of this.subscriptions.values()) {
-            if (!matchesFilter(sub.filter, wire)) {
-                continue;
-            }
-            if (sub.minIntervalMs > 0) {
-                const last = sub.lastSent.get(adv.address) || 0;
-                if (now - last < sub.minIntervalMs) {
-                    continue;
-                }
-                sub.lastSent.set(adv.address, now);
-            }
-            // Fire-and-forget push; no callback. The subscriber handles 'blePacket'.
-            this.sendTo(sub.subscriberId, 'blePacket', toPacket(sub.subscriptionId, wire));
-        }
+        await this.setStateAsync('info.subscribers', this.registry.subscriberCount(), true);
+        await this.setStateAsync('info.subscriptions', JSON.stringify(this.registry.list()), true);
     }
 
     // ---- message router ---------------------------------------------------
+
+    private reply(obj: ioBroker.Message, payload: unknown): void {
+        if (obj.callback) {
+            this.sendTo(obj.from, obj.command, payload, obj.callback);
+        }
+    }
 
     private async onAdapterMessage(obj: ioBroker.Message): Promise<void> {
         if (!obj?.command) {
             return;
         }
+        try {
+            await this.handleMessage(obj);
+        } catch (e) {
+            // Whatever goes wrong, a caller that waits for a reply gets one.
+            this.log.debug(`${obj.command} from ${String(obj.from)} failed unexpectedly: ${errorText(e)}`);
+            try {
+                this.reply(obj, toErrorPayload(e));
+            } catch {
+                // nothing more to do
+            }
+        }
+    }
+
+    private async handleMessage(obj: ioBroker.Message): Promise<void> {
         if (GATT_COMMANDS.has(obj.command)) {
             await this.handleGatt(obj);
             return;
@@ -683,23 +447,13 @@ class BleGatewayAdapter extends Adapter {
                 await this.handleUnsubscribe(obj);
                 break;
             case 'getStatus':
-                if (obj.callback) {
-                    this.sendTo(
-                        obj.from,
-                        obj.command,
-                        {
-                            controller: this.controllerInfo(),
-                            subscribers: new Set([...this.subscriptions.values()].map(s => s.subscriberId)).size,
-                            subscriptions: [...this.subscriptions.values()].map(s => ({
-                                subscriber: s.subscriberId,
-                                subscriptionId: s.subscriptionId,
-                                filter: s.filter,
-                            })),
-                            connections: this.gatt.list(),
-                        },
-                        obj.callback,
-                    );
-                }
+                this.reply(obj, {
+                    controller: this.radio.controllerInfo(),
+                    subscribers: this.registry.subscriberCount(),
+                    subscriptions: this.registry.list(),
+                    connections: this.radio.connections(),
+                    radio: this.radio.status(),
+                });
                 break;
             case 'scan':
                 await this.handleDiagnosticScan(obj);
@@ -715,9 +469,7 @@ class BleGatewayAdapter extends Adapter {
                 // controllers other instances announced (js-controller 8) stay visible, but are marked
                 const users = await bluetoothControllerUsers(this);
                 adapters = adapters.map(a => ({ ...a, label: `${a.label}${usedBySuffix(users, a.label)}` }));
-                if (obj.callback) {
-                    this.sendTo(obj.from, obj.command, adapters, obj.callback);
-                }
+                this.reply(obj, adapters);
                 break;
             }
         }
@@ -727,80 +479,46 @@ class BleGatewayAdapter extends Adapter {
 
     private async handleGatt(obj: ioBroker.Message): Promise<void> {
         const owner = this.subscriberIdFrom(obj.from);
-        const reply = (payload: Record<string, unknown>): void => {
-            if (obj.callback) {
-                this.sendTo(obj.from, obj.command, payload, obj.callback);
-            }
-        };
         const msg = (obj.message || {}) as Record<string, unknown>;
+        const call = <T>(method: RadioMethod): Promise<T> => this.radio.request<T>(method, owner, msg);
         try {
             let result: Record<string, unknown> = { ok: true };
             switch (obj.command) {
                 case 'gattConnect': {
-                    await this.openController();
+                    await this.startRadio();
                     // Watch first, so a client dying mid-connect is still noticed.
                     await this.watchAlive(owner);
                     try {
-                        const r = await this.gatt.connect(owner, msg as unknown as GattConnectPayload);
+                        const r = await call<Record<string, unknown>>('gattConnect');
                         result = { ok: true, ...r };
                     } finally {
                         await this.maybeUnwatch(owner);
                     }
                     break;
                 }
-                case 'gattSubscribe':
-                    await this.gatt.subscribe(owner, msg as unknown as GattSubscribePayload);
-                    break;
-                case 'gattUnsubscribe':
-                    await this.gatt.unsubscribe(owner, msg as unknown as GattCharPayload);
-                    break;
-                case 'gattWrite':
-                    await this.gatt.write(owner, msg as unknown as GattWritePayload);
-                    break;
                 case 'gattRead':
-                    result = { ok: true, data: await this.gatt.read(owner, msg as unknown as GattCharPayload) };
+                    result = { ok: true, data: await call('gattRead') };
                     break;
                 case 'gattDescriptors':
-                    result = {
-                        ok: true,
-                        descriptors: await this.gatt.descriptors(owner, msg as unknown as GattCharPayload),
-                    };
+                    result = { ok: true, descriptors: await call('gattDescriptors') };
                     break;
                 case 'gattReadDescriptor':
-                    result = {
-                        ok: true,
-                        data: await this.gatt.readDescriptor(owner, msg as unknown as GattDescriptorPayload),
-                    };
-                    break;
-                case 'gattWriteDescriptor':
-                    await this.gatt.writeDescriptor(owner, msg as unknown as GattDescriptorWritePayload);
+                    result = { ok: true, data: await call('gattReadDescriptor') };
                     break;
                 case 'gattDisconnect':
-                    await this.gatt.disconnect(owner, (msg as unknown as GattDisconnectPayload).connectionId);
+                    await call('gattDisconnect');
                     await this.maybeUnwatch(owner);
                     break;
+                default:
+                    // gattSubscribe, gattUnsubscribe, gattWrite, gattWriteDescriptor
+                    await call(obj.command as RadioMethod);
+                    break;
             }
-            reply(result);
+            this.reply(obj, result);
         } catch (e) {
-            const message = (e as Error).message || String(e);
             // Offline devices are normal for clients — they decide what to log.
-            this.log.debug(`${obj.command} from ${owner} failed: ${message}`);
-            reply({ error: message });
-        }
-    }
-
-    // MTU and ATT error fixes in noble's HCI GATT client (see noble-hci-patch.ts).
-    private patchNoble(): void {
-        try {
-            const gattModule = require('@stoprocent/noble/lib/hci-socket/gatt.js');
-            const gattClass = typeof gattModule === 'function' ? gattModule : gattModule?.Gatt;
-            if (!applyNobleHciPatch(gattClass?.prototype)) {
-                this.log.warn(
-                    'Unknown noble version: the negotiated MTU may be too large and GATT errors show up as timeouts',
-                );
-            }
-        } catch (e) {
-            this.log.warn(`Cannot patch noble's GATT client: ${(e as Error).message}`);
+            this.log.debug(`${obj.command} from ${owner} failed: ${errorText(e)}`);
+            this.reply(obj, toErrorPayload(e));
         }
     }
 
@@ -810,14 +528,9 @@ class BleGatewayAdapter extends Adapter {
     }
 
     private async handleSubscribe(obj: ioBroker.Message): Promise<void> {
-        const reply = (payload: Record<string, unknown>): void => {
-            if (obj.callback) {
-                this.sendTo(obj.from, obj.command, payload, obj.callback);
-            }
-        };
         const msg = (obj.message as SubscribePayload) || ({} as SubscribePayload);
         if (!msg.subscriptionId) {
-            reply({ error: 'subscriptionId is required' });
+            this.reply(obj, toErrorPayload(new GatewayError('INVALID_ARGUMENT', 'subscriptionId is required')));
             return;
         }
         const subscriberId = this.subscriberIdFrom(obj.from);
@@ -825,12 +538,11 @@ class BleGatewayAdapter extends Adapter {
         try {
             filter = normalizeFilter(msg.filter);
         } catch (e) {
-            if (e instanceof GatewayError) {
-                this.log.debug(`subscribe from ${subscriberId} rejected: ${e.message}`);
-                reply({ error: e.message, code: e.code });
-                return;
-            }
-            throw e;
+            // Whatever the validation threw, the caller gets a rejection with a code and nothing is registered.
+            const text = e instanceof GatewayError ? e.message : 'filter is invalid';
+            this.log.debug(`subscribe from ${subscriberId} rejected: ${text}`);
+            this.reply(obj, toErrorPayload(new GatewayError('INVALID_ARGUMENT', text)));
+            return;
         }
         if (isEmptyFilter(filter)) {
             this.log.warn(
@@ -840,43 +552,29 @@ class BleGatewayAdapter extends Adapter {
 
         const minIntervalMs = Math.max(0, parseInt(msg.minIntervalMs as unknown as string, 10) || 0);
         const key = `${subscriberId}::${msg.subscriptionId}`;
-        const previous = this.subscriptions.get(key);
-        let registered = false;
-
-        try {
-            const hci = await this.resolveController();
-            // Register before starting the scan, so an unsubscribe of another
-            // subscriber that runs in the meantime sees us and does not stop
-            // the scan we are about to rely on.
-            this.subscriptions.set(key, {
-                subscriberId,
-                subscriptionId: msg.subscriptionId,
-                filter,
-                minIntervalMs,
-                lastSent: new Map(),
-            });
-            registered = true;
-            await this.ensureNoble(hci);
-            await this.ensureScanning();
-        } catch (e) {
-            if (registered) {
-                if (previous) {
-                    this.subscriptions.set(key, previous);
-                } else {
-                    this.subscriptions.delete(key);
-                }
-                await this.maybeStopScanning().catch(() => undefined);
-            }
-            this.log.error(`subscribe failed for ${subscriberId}: ${(e as Error).message}`);
-            reply({ error: (e as Error).message });
-            return;
-        }
-
+        // Subscriptions are declarative: a valid one is always accepted and holds until
+        // it is removed or the subscriber dies, also while the radio is not available.
+        this.registry.set(subscriberId, msg.subscriptionId, filter, minIntervalMs);
         await this.watchAlive(subscriberId);
-        await this.setStateAsync('info.connection', true, true);
         await this.updateInfoStates();
+
+        let scanning = false;
+        let reason = '';
+        try {
+            await this.startRadio();
+            scanning = await this.radio.setFilters(this.registry.filters());
+            if (!scanning) {
+                const status = this.radio.status();
+                reason = `radio process ${status.state}, controller ${this.radio.controllerInfo().powerState}`;
+            }
+        } catch (e) {
+            reason = errorText(e);
+        }
+        if (!scanning) {
+            this.log.warn(`Subscription ${key} is registered, but the BLE scan is not running yet: ${reason}`);
+        }
         this.log.info(`Subscribed ${key} (filter: ${JSON.stringify(filter)})`);
-        reply({ ok: true, controller: this.controllerInfo() });
+        this.reply(obj, { ok: true, controller: this.radio.controllerInfo() });
     }
 
     private async handleUnsubscribe(obj: ioBroker.Message): Promise<void> {
@@ -884,32 +582,25 @@ class BleGatewayAdapter extends Adapter {
         const msg = (obj.message as UnsubscribePayload) || {};
         if (msg.subscriptionId) {
             const key = `${subscriberId}::${msg.subscriptionId}`;
-            this.subscriptions.delete(key);
+            this.registry.delete(subscriberId, msg.subscriptionId);
             await this.maybeUnwatch(subscriberId);
             await this.updateInfoStates();
-            await this.maybeStopScanning();
+            await this.syncFilters();
             this.log.info(`Unsubscribed ${key}`);
         } else {
             // "Everything of mine" — the client is shutting down, so its GATT
             // connections go too.
             await this.removeSubscriptionsFor(subscriberId);
-            const closed = await this.gatt.dropOwner(subscriberId);
+            const closed = await this.dropOwner(subscriberId);
             await this.maybeUnwatch(subscriberId);
             this.log.info(
                 `Unsubscribed all of ${subscriberId}${closed ? ` and closed ${closed} GATT connection(s)` : ''}`,
             );
         }
-        if (obj.callback) {
-            this.sendTo(obj.from, obj.command, { ok: true }, obj.callback);
-        }
+        this.reply(obj, { ok: true });
     }
 
     private async handleDiagnosticScan(obj: ioBroker.Message): Promise<void> {
-        const reply = (payload: unknown): void => {
-            if (obj.callback) {
-                this.sendTo(obj.from, obj.command, payload, obj.callback);
-            }
-        };
         const msg = (obj.message as { duration?: number; hciDevice?: number | string; namePrefixes?: string }) || {};
         const ms =
             parseInt(msg.duration as unknown as string, 10) ||
@@ -917,35 +608,43 @@ class BleGatewayAdapter extends Adapter {
             8000;
         const prefixes = parsePrefixes(typeof msg.namePrefixes === 'string' ? msg.namePrefixes : undefined);
 
-        if (this.diag) {
-            reply({ error: 'A diagnostic scan is already running' });
+        if (this.diagRunning) {
+            this.reply(obj, toErrorPayload(new GatewayError('BUSY', 'A diagnostic scan is already running')));
             return;
         }
 
         // Claim the slot before the first await, so a second scan request
         // arriving meanwhile is rejected instead of running in parallel.
-        const diag = new Map<string, { address: string; localName: string; rssi: number }>();
-        this.diag = diag;
+        this.diagRunning = true;
         try {
-            await this.openController(
-                msg.hciDevice !== undefined && msg.hciDevice !== '' ? msg.hciDevice : this.config.hciDevice,
-            );
-            await this.ensureScanning();
-            this.log.info(`Diagnostic scan on hci${this.currentHci} for ${ms} ms...`);
-            await this.delay(ms);
-            const list = [...diag.values()]
-                .filter(d => matchesPrefix(d.localName, prefixes))
-                .sort((a, b) => b.rssi - a.rssi);
-            this.diag = null;
-            // Stops only if no subscriber needs the scan — also covers the
-            // last subscriber leaving while the diagnostic scan was running.
-            await this.maybeStopScanning();
-            this.log.info(`Diagnostic scan finished: ${list.length} device(s)`);
-            reply(list);
+            const wanted = msg.hciDevice !== undefined && msg.hciDevice !== '' ? msg.hciDevice : this.config.hciDevice;
+            await this.checkDiagController(wanted);
+            await this.startRadio(wanted);
+            const found = await this.radio.request<DiagScanDevice[]>('diagScan', 'adapter', { ms });
+            const list = found.filter(d => matchesPrefix(d.localName, prefixes)).sort((a, b) => b.rssi - a.rssi);
+            this.reply(obj, list);
         } catch (e) {
-            this.diag = null;
-            await this.maybeStopScanning().catch(() => undefined);
-            reply({ error: (e as Error).message });
+            this.reply(obj, toErrorPayload(e));
+        } finally {
+            this.diagRunning = false;
+        }
+    }
+
+    // The radio process cannot change its controller; a scan on another one needs a restart of the adapter.
+    private async checkDiagController(wanted: number | string): Promise<void> {
+        if (!this.radioControllerSet || String(wanted) === String(this.radioController)) {
+            return;
+        }
+        const running = this.radio.hciId();
+        if (running < 0) {
+            return;
+        }
+        const hci = await this.lookupHci(wanted);
+        if (hci !== running) {
+            throw new GatewayError(
+                'INVALID_ARGUMENT',
+                `Cannot switch to hci${hci} in-process — please restart the adapter to apply the change.`,
+            );
         }
     }
 }
