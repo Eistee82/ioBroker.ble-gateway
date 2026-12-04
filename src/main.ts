@@ -16,6 +16,7 @@ import type {
     UnsubscribePayload,
 } from './types';
 import { BleScanner, type Advertisement } from './lib/scanner';
+import { GatewayError } from './lib/errors';
 import { readHciInfos } from './lib/hci-info';
 import type { AdapterTimers } from './lib/timers';
 import { GattProxy } from './lib/gatt-proxy';
@@ -820,7 +821,17 @@ class BleGatewayAdapter extends Adapter {
             return;
         }
         const subscriberId = this.subscriberIdFrom(obj.from);
-        const filter: BleFilter = normalizeFilter(msg.filter);
+        let filter: BleFilter;
+        try {
+            filter = normalizeFilter(msg.filter);
+        } catch (e) {
+            if (e instanceof GatewayError) {
+                this.log.debug(`subscribe from ${subscriberId} rejected: ${e.message}`);
+                reply({ error: e.message, code: e.code });
+                return;
+            }
+            throw e;
+        }
         if (isEmptyFilter(filter)) {
             this.log.warn(
                 `Subscription ${subscriberId}::${msg.subscriptionId} has an empty filter — receives ALL devices`,

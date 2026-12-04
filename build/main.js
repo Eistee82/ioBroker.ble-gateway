@@ -3,6 +3,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 const adapter_core_1 = require("@iobroker/adapter-core");
 const node_fs_1 = require("node:fs");
 const scanner_1 = require("./lib/scanner");
+const errors_1 = require("./lib/errors");
 const hci_info_1 = require("./lib/hci-info");
 const gatt_proxy_1 = require("./lib/gatt-proxy");
 const noble_hci_patch_1 = require("./lib/noble-hci-patch");
@@ -735,7 +736,18 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
             return;
         }
         const subscriberId = this.subscriberIdFrom(obj.from);
-        const filter = (0, advertisement_1.normalizeFilter)(msg.filter);
+        let filter;
+        try {
+            filter = (0, advertisement_1.normalizeFilter)(msg.filter);
+        }
+        catch (e) {
+            if (e instanceof errors_1.GatewayError) {
+                this.log.debug(`subscribe from ${subscriberId} rejected: ${e.message}`);
+                reply({ error: e.message, code: e.code });
+                return;
+            }
+            throw e;
+        }
         if ((0, advertisement_1.isEmptyFilter)(filter)) {
             this.log.warn(`Subscription ${subscriberId}::${msg.subscriptionId} has an empty filter — receives ALL devices`);
         }

@@ -1,5 +1,6 @@
 import type { BleFilter, BlePacket } from '../types';
 import type { Advertisement } from './scanner';
+import { GatewayError } from './errors';
 import { normalizeUuid } from './uuid';
 
 /** An advertisement as it travels between processes: binary fields are lowercase HEX, absent fields stay absent. */
@@ -74,14 +75,49 @@ export function isEmptyFilter(f: BleFilter): boolean {
     );
 }
 
-/** Copy of the filter with `macs` and `namePrefixes` lower-cased; the input is not modified. */
-export function normalizeFilter(f: BleFilter | undefined): BleFilter {
-    const out: BleFilter = { ...(f || {}) };
-    if (out.macs) {
-        out.macs = out.macs.map(m => m.toLowerCase());
+function stringArray(value: unknown, field: string, coerce: boolean): string[] | undefined {
+    if (value === undefined || value === null) {
+        return undefined;
     }
-    if (out.namePrefixes) {
-        out.namePrefixes = out.namePrefixes.map(p => String(p).toLowerCase());
+    if (!Array.isArray(value) || (!coerce && value.some(v => typeof v !== 'string'))) {
+        throw new GatewayError('INVALID_ARGUMENT', `filter.${field} must be an array of strings`);
+    }
+    return value.map(v => (coerce ? String(v) : v));
+}
+
+/**
+ * Validated copy of a subscription filter: only the known keys, new arrays,
+ * `macs` and `namePrefixes` lower-cased; the input is not modified. The single
+ * validation point: throws GatewayError('INVALID_ARGUMENT') for a malformed
+ * filter, and matchesFilter never throws for what this returns.
+ */
+export function normalizeFilter(f: unknown): BleFilter {
+    if (f === undefined || f === null) {
+        return {};
+    }
+    if (typeof f !== 'object' || Array.isArray(f)) {
+        throw new GatewayError('INVALID_ARGUMENT', 'filter must be an object');
+    }
+    const raw = f as Record<string, unknown>;
+    const out: BleFilter = {};
+    const macs = stringArray(raw.macs, 'macs', false);
+    if (macs) {
+        out.macs = macs.map(m => m.toLowerCase());
+    }
+    const namePrefixes = stringArray(raw.namePrefixes, 'namePrefixes', true);
+    if (namePrefixes) {
+        out.namePrefixes = namePrefixes.map(p => p.toLowerCase());
+    }
+    const serviceUuids = stringArray(raw.serviceUuids, 'serviceUuids', false);
+    if (serviceUuids) {
+        out.serviceUuids = serviceUuids;
+    }
+    const id = raw.manufacturerId;
+    if (id !== undefined && id !== null) {
+        if (typeof id !== 'number' || !Number.isInteger(id) || id < 0 || id > 65535) {
+            throw new GatewayError('INVALID_ARGUMENT', 'filter.manufacturerId must be an integer between 0 and 65535');
+        }
+        out.manufacturerId = id;
     }
     return out;
 }

@@ -20,8 +20,13 @@ export declare function toWire(adv: Advertisement, ts: number): WireAdvertisemen
 export declare function parsePrefixes(raw: string | undefined): string[];
 export declare function matchesPrefix(name: string, prefixes: string[]): boolean;
 export declare function isEmptyFilter(f: BleFilter): boolean;
-/** Copy of the filter with `macs` and `namePrefixes` lower-cased; the input is not modified. */
-export declare function normalizeFilter(f: BleFilter | undefined): BleFilter;
+/**
+ * Validated copy of a subscription filter: only the known keys, new arrays,
+ * `macs` and `namePrefixes` lower-cased; the input is not modified. The single
+ * validation point: throws GatewayError('INVALID_ARGUMENT') for a malformed
+ * filter, and matchesFilter never throws for what this returns.
+ */
+export declare function normalizeFilter(f: unknown): BleFilter;
 /** Filter semantics of 0.2.1. `f` must be normalised (see normalizeFilter). */
 export declare function matchesFilter(f: BleFilter, ad: WireAdvertisement): boolean;
 export declare function matchesAny(filters: readonly BleFilter[], ad: WireAdvertisement): boolean;

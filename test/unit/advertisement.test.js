@@ -14,6 +14,17 @@ const {
 
 const ad = o => ({ address: 'aa:bb:cc:dd:ee:ff', addressType: 'public', rssi: -70, ts: 1000, ...o });
 
+const invalid = (f, text) => {
+    try {
+        normalizeFilter(f);
+    } catch (e) {
+        expect(e.code).to.equal('INVALID_ARGUMENT');
+        expect(e.message).to.equal(text);
+        return;
+    }
+    throw new Error('expected a throw');
+};
+
 describe('advertisement', () => {
     it('toWire converts Buffers to hex and leaves absent fields absent', () =>
         expect(
@@ -78,6 +89,64 @@ describe('advertisement', () => {
         expect(normalizeFilter(f).macs).to.deep.equal(['aa:bb:cc:dd:ee:ff']);
         expect(f.macs[0]).to.equal('AA:BB:CC:DD:EE:FF');
         expect(normalizeFilter(undefined)).to.deep.equal({});
+    });
+
+    it('normalizeFilter: undefined, null and {} give an empty filter', () => {
+        expect(normalizeFilter(undefined)).to.deep.equal({});
+        expect(normalizeFilter(null)).to.deep.equal({});
+        expect(normalizeFilter({})).to.deep.equal({});
+    });
+
+    it('normalizeFilter rejects anything that is not a plain object', () => {
+        for (const f of [[], ['a'], 'x', 5, true]) {
+            invalid(f, 'filter must be an object');
+        }
+    });
+
+    it('normalizeFilter: macs, namePrefixes and serviceUuids must be arrays', () => {
+        for (const field of ['macs', 'namePrefixes', 'serviceUuids']) {
+            for (const v of ['aa', 5, true, {}]) {
+                invalid({ [field]: v }, `filter.${field} must be an array of strings`);
+            }
+        }
+    });
+
+    it('normalizeFilter: elements of macs and serviceUuids must be strings', () => {
+        invalid({ macs: [1] }, 'filter.macs must be an array of strings');
+        invalid({ serviceUuids: ['fff0', null] }, 'filter.serviceUuids must be an array of strings');
+    });
+
+    it('normalizeFilter: namePrefixes are coerced with String(), macs and namePrefixes lower-cased', () => {
+        const f = normalizeFilter({ macs: ['AA:BB:CC:DD:EE:FF'], namePrefixes: [12, 'HM'], serviceUuids: ['FFF0'] });
+        expect(f).to.deep.equal({ macs: ['aa:bb:cc:dd:ee:ff'], namePrefixes: ['12', 'hm'], serviceUuids: ['FFF0'] });
+    });
+
+    it('normalizeFilter: manufacturerId must be an integer from 0 to 65535', () => {
+        for (const v of [-1, 65536, 1.5, NaN, Infinity, '5', true, {}]) {
+            invalid({ manufacturerId: v }, 'filter.manufacturerId must be an integer between 0 and 65535');
+        }
+        expect(normalizeFilter({ manufacturerId: 0 })).to.deep.equal({ manufacturerId: 0 });
+        expect(normalizeFilter({ manufacturerId: 65535 })).to.deep.equal({ manufacturerId: 65535 });
+    });
+
+    it('normalizeFilter: null fields count as absent', () => {
+        const f = { macs: null, namePrefixes: null, serviceUuids: null, manufacturerId: null };
+        expect(normalizeFilter(f)).to.deep.equal({});
+    });
+
+    it('normalizeFilter drops unknown keys and shares no array with its input', () => {
+        const input = { macs: ['aa:bb:cc:dd:ee:ff'], namePrefixes: ['x'], serviceUuids: ['fff0'], extra: 1 };
+        const out = normalizeFilter(input);
+        expect(out).to.not.have.property('extra');
+        input.macs.push('11:22:33:44:55:66');
+        input.namePrefixes.push('y');
+        input.serviceUuids.push('fff1');
+        expect(out).to.deep.equal({ macs: ['aa:bb:cc:dd:ee:ff'], namePrefixes: ['x'], serviceUuids: ['fff0'] });
+    });
+
+    it('matchesFilter does not throw for a normalised filter', () => {
+        const f = normalizeFilter({ macs: ['A'], namePrefixes: [1], serviceUuids: ['FFF0'], manufacturerId: 1 });
+        expect(() => matchesFilter(f, ad())).to.not.throw();
     });
 
     it('toPacket builds the 0.2.1 blePacket', () =>
