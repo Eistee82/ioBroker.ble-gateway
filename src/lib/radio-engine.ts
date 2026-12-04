@@ -19,6 +19,7 @@ import { GATEWAY_STOPPING, GatewayError, toErrorPayload } from './errors';
 import { GattProxy, type GattTiming } from './gatt-proxy';
 import {
     AD_BATCH_MS,
+    MAX_DIAG_MS,
     PERIPHERAL_FRESH_MS,
     SCAN_SILENCE_MS,
     type DiagScanDevice,
@@ -77,7 +78,6 @@ interface Finder {
 const LOG_THROTTLE_MS = 60000;
 // More than this in one 100 ms bundle cannot come from a controller; it only happens when this process stalls.
 const MAX_PENDING_ADS = 2000;
-const MAX_DIAG_MS = 600000;
 const DEFAULT_SHUTDOWN_WAIT_MS = 2000;
 
 const errorText = (e: unknown): string => (e instanceof Error ? e.message : String(e));

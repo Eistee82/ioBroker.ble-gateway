@@ -7,6 +7,7 @@ const hci_info_1 = require("./lib/hci-info");
 const advertisement_1 = require("./lib/advertisement");
 const subscriptions_1 = require("./lib/subscriptions");
 const radio_supervisor_1 = require("./lib/radio-supervisor");
+const radio_protocol_1 = require("./lib/radio-protocol");
 const used_resources_1 = require("./lib/used-resources");
 const MAC_RE = /^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$/i;
 const ALIVE_PREFIX = 'system.adapter.';
@@ -580,9 +581,10 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
     }
     async handleDiagnosticScan(obj) {
         const msg = obj.message || {};
-        const ms = parseInt(msg.duration, 10) ||
+        // Never longer than the radio process scans (and than a timer takes).
+        const ms = Math.min(parseInt(msg.duration, 10) ||
             parseInt(this.config.scanDurationMs, 10) ||
-            8000;
+            8000, radio_protocol_1.MAX_DIAG_MS);
         const prefixes = (0, advertisement_1.parsePrefixes)(typeof msg.namePrefixes === 'string' ? msg.namePrefixes : undefined);
         if (this.diagRunning) {
             this.reply(obj, (0, errors_1.toErrorPayload)(new errors_1.GatewayError('BUSY', 'A diagnostic scan is already running')));

@@ -7,7 +7,7 @@ import type { AdapterTimers } from './lib/timers';
 import { isEmptyFilter, matchesPrefix, normalizeFilter, parsePrefixes } from './lib/advertisement';
 import { SubscriptionRegistry } from './lib/subscriptions';
 import { RadioSupervisor } from './lib/radio-supervisor';
-import type { DiagScanDevice, RadioMethod } from './lib/radio-protocol';
+import { MAX_DIAG_MS, type DiagScanDevice, type RadioMethod } from './lib/radio-protocol';
 import { bluetoothControllerUsers, claimBluetoothController, usedBySuffix } from './lib/used-resources';
 
 interface HciAdapterInfo {
@@ -629,10 +629,13 @@ class BleGatewayAdapter extends Adapter {
 
     private async handleDiagnosticScan(obj: ioBroker.Message): Promise<void> {
         const msg = (obj.message as { duration?: number; hciDevice?: number | string; namePrefixes?: string }) || {};
-        const ms =
+        // Never longer than the radio process scans (and than a timer takes).
+        const ms = Math.min(
             parseInt(msg.duration as unknown as string, 10) ||
-            parseInt(this.config.scanDurationMs as string, 10) ||
-            8000;
+                parseInt(this.config.scanDurationMs as string, 10) ||
+                8000,
+            MAX_DIAG_MS,
+        );
         const prefixes = parsePrefixes(typeof msg.namePrefixes === 'string' ? msg.namePrefixes : undefined);
 
         if (this.diagRunning) {

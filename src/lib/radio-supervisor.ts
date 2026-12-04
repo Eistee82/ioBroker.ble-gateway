@@ -17,6 +17,7 @@ import type { WireAdvertisement } from './advertisement';
 import { GATEWAY_STOPPING, GatewayError, RADIO_RESTARTING, RADIO_RESTART_ABORTED, fromErrorPayload } from './errors';
 import {
     HEARTBEAT_TIMEOUT_MS,
+    MAX_DIAG_MS,
     POWER_LOSS_RESTART_MS,
     READY_WAIT_MS,
     RESTART_BACKOFF_MS,
@@ -120,6 +121,8 @@ const MAX_STDERR_LINES = 20;
 const MAX_STDERR_LINE_LENGTH = 2000;
 /** A round of the heartbeat check that comes this much later than planned means the adapter itself was blocked. */
 const BLOCKED_TOLERANCE_MS = 1000;
+/** The longest delay a timer takes (32-bit signed). */
+const MAX_TIMER_MS = 2 ** 31 - 1;
 
 const errorText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
@@ -556,6 +559,15 @@ export class RadioSupervisor {
         if (child !== this.child || !msg || typeof msg !== 'object') {
             return;
         }
+        try {
+            this.handleMessage(child, msg);
+        } catch (e) {
+            // Nothing a child sends may throw into the event loop of the adapter.
+            this.log.error(`Error handling a message of the radio process: ${errorText(e)}`);
+        }
+    }
+
+    private handleMessage(child: Child, msg: WorkerMessage): void {
         switch (msg.t) {
             case 'hb':
                 this.lastHb = this.now();
@@ -677,7 +689,12 @@ export class RadioSupervisor {
         for (const req of list) {
             this.timers.clearTimeout(req.timer);
             req.timer = undefined;
-            this.dispatch(child, req);
+            try {
+                this.dispatch(child, req);
+            } catch (e) {
+                // One request that cannot be dispatched must not strand the others.
+                req.reject(e instanceof Error ? e : new Error(errorText(e)));
+            }
         }
     }
 
@@ -712,11 +729,14 @@ export class RadioSupervisor {
         }
         let ms = this.timing.requestSafetyMs;
         if (req.method === 'diagScan') {
+            // The radio process caps the scan at MAX_DIAG_MS.
             const scanMs = Number((req.payload as { ms?: unknown } | undefined)?.ms);
             if (Number.isFinite(scanMs) && scanMs > 0) {
-                ms += scanMs;
+                ms += Math.min(scanMs, MAX_DIAG_MS);
             }
         }
+        // Timers longer than 32 bits throw (js-controller) or fire at once (Node).
+        ms = Math.min(ms, MAX_TIMER_MS);
         req.timer = this.timers.setTimeout(() => {
             if (this.pending.delete(id)) {
                 req.reject(new GatewayError('INTERNAL', `Radio request ${req.method} got no answer within ${ms} ms`));

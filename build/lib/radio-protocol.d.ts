@@ -58,6 +58,8 @@ export interface SetFiltersPayload {
 export interface SetFiltersResult {
     scanning: boolean;
 }
+/** The longest diagnostic scan; a longer request is shortened to this. */
+export declare const MAX_DIAG_MS = 600000;
 /** Payload of `diagScan`. */
 export interface DiagScanPayload {
     ms: number;

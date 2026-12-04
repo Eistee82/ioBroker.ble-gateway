@@ -142,6 +142,7 @@ export declare class RadioSupervisor {
     private onExit;
     private onError;
     private onMessage;
+    private handleMessage;
     private onLog;
     private onResponse;
     private onState;

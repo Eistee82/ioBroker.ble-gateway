@@ -942,4 +942,53 @@ describe('RadioSupervisor', () => {
         expect(calls.resolve).to.equal(resolves);
         expect(children).to.have.length(0);
     });
+
+    // Timers like those of js-controller: a delay above 32 bits throws.
+    const strictTimers = {
+        ...timers,
+        setTimeout: (cb, ms) => {
+            if (!(ms <= 2147483647)) {
+                throw new Error(`Timeout (${ms}) is larger than a 32-bit signed integer (2147483647)`);
+            }
+            return setTimeout(cb, ms);
+        },
+    };
+
+    describe('requests queued before the radio is ready', () => {
+        const setupQueued = () =>
+            setup({
+                timers: strictTimers,
+                timing: { readyWaitMs: 500 },
+                childOptions: () => ({ autoState: false, onReq: answerAll({ connectionId: 'gatt1' }) }),
+            });
+
+        it('a diagnostic scan with a huge duration neither throws nor strands the other requests', async () => {
+            const sup = setupQueued();
+            const diag = sup.request('diagScan', 'adapter', { ms: 3e9 });
+            const conn = sup.request('gattConnect', 'h.0', { address: ADDR });
+            const filters = sup.setFilters([{}]);
+            await waitFor(() => children.length === 1, 500, 'child');
+            expect(() => children[0].msg({ t: 'state', powerState: 'poweredOn', scanning: false })).to.not.throw();
+            expect(await conn).to.deep.equal({ connectionId: 'gatt1' });
+            expect(await diag).to.deep.equal({ connectionId: 'gatt1' });
+            expect(await filters).to.equal(true);
+            expect(children[0].reqs().map(r => r.method)).to.have.members(['diagScan', 'gattConnect', 'setFilters']);
+        });
+
+        it('a request that cannot be dispatched is rejected and the others are still served', async () => {
+            const sup = setupQueued();
+            const bad = failure(
+                sup.request('diagScan', 'adapter', {
+                    get ms() {
+                        throw new Error('broken payload');
+                    },
+                }),
+            );
+            const conn = sup.request('gattConnect', 'h.0', { address: ADDR });
+            await waitFor(() => children.length === 1, 500, 'child');
+            expect(() => children[0].msg({ t: 'state', powerState: 'poweredOn', scanning: false })).to.not.throw();
+            expect((await bad).message).to.match(/broken payload/);
+            expect(await conn).to.deep.equal({ connectionId: 'gatt1' });
+        });
+    });
 });

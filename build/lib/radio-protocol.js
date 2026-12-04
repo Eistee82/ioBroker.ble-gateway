@@ -6,7 +6,9 @@
 // Adapter -> radio:  init, req (one answer each, matched by id), shutdown
 // Radio -> adapter:  res (answer to a req), state, ads, push, conns, link, hb, log, fail
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.SCAN_SILENCE_MS = exports.PERIPHERAL_FRESH_MS = exports.WORKER_MAX_OLD_SPACE_MB = exports.UNLOAD_KILL_MS = exports.POWER_LOSS_RESTART_MS = exports.READY_WAIT_MS = exports.STABLE_RUN_MS = exports.RESTART_BACKOFF_MS = exports.AD_BATCH_MS = exports.HEARTBEAT_TIMEOUT_MS = exports.HEARTBEAT_INTERVAL_MS = void 0;
+exports.SCAN_SILENCE_MS = exports.PERIPHERAL_FRESH_MS = exports.WORKER_MAX_OLD_SPACE_MB = exports.UNLOAD_KILL_MS = exports.POWER_LOSS_RESTART_MS = exports.READY_WAIT_MS = exports.STABLE_RUN_MS = exports.RESTART_BACKOFF_MS = exports.AD_BATCH_MS = exports.HEARTBEAT_TIMEOUT_MS = exports.HEARTBEAT_INTERVAL_MS = exports.MAX_DIAG_MS = void 0;
+/** The longest diagnostic scan; a longer request is shortened to this. */
+exports.MAX_DIAG_MS = 600000;
 /** Heartbeat every second; the adapter kills a radio process that is silent for HEARTBEAT_TIMEOUT_MS. */
 exports.HEARTBEAT_INTERVAL_MS = 1000;
 exports.HEARTBEAT_TIMEOUT_MS = 10000;

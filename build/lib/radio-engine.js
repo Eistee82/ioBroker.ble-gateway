@@ -23,7 +23,6 @@ const scanner_1 = require("./scanner");
 const LOG_THROTTLE_MS = 60000;
 // More than this in one 100 ms bundle cannot come from a controller; it only happens when this process stalls.
 const MAX_PENDING_ADS = 2000;
-const MAX_DIAG_MS = 600000;
 const DEFAULT_SHUTDOWN_WAIT_MS = 2000;
 const errorText = (e) => (e instanceof Error ? e.message : String(e));
 class RadioEngine {
@@ -299,7 +298,7 @@ class RadioEngine {
             if (this.stopped) {
                 throw new errors_1.GatewayError('RADIO_UNAVAILABLE', errors_1.GATEWAY_STOPPING);
             }
-            const duration = Math.min(Math.round(ms), MAX_DIAG_MS);
+            const duration = Math.min(Math.round(ms), radio_protocol_1.MAX_DIAG_MS);
             this.log.info(`Diagnostic scan for ${duration} ms...`);
             // A tracked timer (not timers.delay), so shutdown() can end the wait.
             await new Promise((resolve, reject) => {
