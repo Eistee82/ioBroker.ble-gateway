@@ -190,7 +190,7 @@
       "type": "state",
       "common": {
         "role": "indicator.connected",
-        "name": "Controller open and scanning",
+        "name": "Radio process ready and controller on",
         "type": "boolean",
         "read": true,
         "write": false,
