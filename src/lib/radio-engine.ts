@@ -95,8 +95,9 @@ export class RadioEngine {
     private readonly scanner: BleScanner;
     private readonly gatt: GattProxy;
     private readonly advHandler = (adv: Advertisement, peripheral: any): void => this.onAdvertisement(adv, peripheral);
-    private readonly stateListener = (): void => {
-        if (!this.scanner.isPoweredOn()) {
+    private readonly stateListener = (state?: string): void => {
+        // Judged by the state noble reports, not by the scanner, which only knows it if its own listener ran first.
+        if (state !== 'poweredOn') {
             // noble throws its peripherals away when the controller goes: a connect to one of ours would
             // open a link that noble does not know, and nobody would own it.
             this.devices.clear();

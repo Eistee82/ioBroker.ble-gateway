@@ -38,8 +38,9 @@ class RadioEngine {
     scanner;
     gatt;
     advHandler = (adv, peripheral) => this.onAdvertisement(adv, peripheral);
-    stateListener = () => {
-        if (!this.scanner.isPoweredOn()) {
+    stateListener = (state) => {
+        // Judged by the state noble reports, not by the scanner, which only knows it if its own listener ran first.
+        if (state !== 'poweredOn') {
             // noble throws its peripherals away when the controller goes: a connect to one of ours would
             // open a link that noble does not know, and nobody would own it.
             this.devices.clear();

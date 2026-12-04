@@ -182,6 +182,18 @@ describe('RadioEngine', () => {
             expect(fresh.connectCalls).to.equal(1);
         });
 
+        it('the cache is cleared from the state noble reports, not from the scanner', async () => {
+            const { noble, call } = setup({ peripheralFreshMs: 5000 });
+            await call('setFilters', OWNER, { filters: [{ macs: [DEV1] }] });
+            const stale = noble.advertise({ address: DEV1 });
+            // noble.state stays poweredOn: the scanner has not seen the change, only the event says so
+            noble.emit('stateChange', 'poweredOff');
+            const connect = call('gattConnect', OWNER, { address: DEV1, discoverTimeoutMs: 100 });
+            const res = await connect;
+            expect(res.error).to.not.equal(undefined);
+            expect(stale.connectCalls).to.equal(0);
+        });
+
         it('a device that is cached but unknown to noble is not connected', async () => {
             const { noble, call } = setup({ peripheralFreshMs: 5000 });
             await call('setFilters', OWNER, { filters: [{ macs: [DEV1] }] });
