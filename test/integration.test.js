@@ -69,6 +69,13 @@ tests.integration(path.join(__dirname, '..'), {
                 expect(res.code).to.equal('INVALID_ARGUMENT');
             });
 
+            it('an unknown command is answered with a code', async function () {
+                this.timeout(30000);
+                const res = await send('noSuchCommand', {});
+                expect(res.code).to.equal('INVALID_ARGUMENT');
+                expect(res.error).to.equal('Unknown command "noSuchCommand"');
+            });
+
             it('subscribe with a malformed filter is rejected and registers nothing', async function () {
                 this.timeout(30000);
                 const res = await send('subscribe', {
