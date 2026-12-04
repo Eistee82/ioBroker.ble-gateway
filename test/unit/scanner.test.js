@@ -1,0 +1,269 @@
+// BleScanner against a simulated noble.
+const { EventEmitter } = require('node:events');
+const { expect } = require('chai');
+const { BleScanner, DEFAULT_SCAN_TIMING } = require('../../build/lib/scanner');
+
+const TIMING = { opTimeoutMs: 50, retryDelaysMs: [20, 40, 60], externalStopDebounceMs: 80 };
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const never = () => new Promise(() => undefined);
+
+function makeNoble() {
+    const noble = new EventEmitter();
+    noble.state = 'poweredOn';
+    noble.startCalls = 0;
+    noble.stopCalls = 0;
+    noble.startArgs = null;
+    noble.startImpl = () => Promise.resolve();
+    // A real noble reports every stop, also our own, with a scanStop event.
+    noble.stopImpl = () => {
+        process.nextTick(() => noble.emit('scanStop'));
+        return Promise.resolve();
+    };
+    noble.startScanningAsync = (...args) => {
+        noble.startCalls++;
+        noble.startArgs = args;
+        return noble.startImpl();
+    };
+    noble.stopScanningAsync = () => {
+        noble.stopCalls++;
+        return noble.stopImpl();
+    };
+    return noble;
+}
+
+function makeLog() {
+    const log = { info: [], warn: [], error: [], debug: [] };
+    return {
+        logs: log,
+        info: m => log.info.push(m),
+        warn: m => log.warn.push(m),
+        error: m => log.error.push(m),
+        debug: m => log.debug.push(m),
+    };
+}
+
+const timers = {
+    setTimeout: (cb, ms) => setTimeout(cb, ms),
+    clearTimeout: t => clearTimeout(t),
+    delay: ms => sleep(ms),
+};
+
+function setup(options = {}) {
+    const noble = makeNoble();
+    const log = makeLog();
+    const failed = [];
+    const scanner = new BleScanner(noble, log, timers, {
+        timing: TIMING,
+        onScanFailed: reason => failed.push(reason),
+        ...options,
+    });
+    return { noble, log, logs: log.logs, scanner, failed };
+}
+
+const noop = () => undefined;
+
+async function rejection(promise) {
+    try {
+        await promise;
+    } catch (e) {
+        return e;
+    }
+    throw new Error('expected a rejection');
+}
+
+describe('BleScanner', () => {
+    const scanners = [];
+    afterEach(async () => {
+        // Cancel pending retry and debounce timers of the test.
+        for (const s of scanners.splice(0)) {
+            await s.stop().catch(noop);
+        }
+    });
+    function make(options) {
+        const ctx = setup(options);
+        scanners.push(ctx.scanner);
+        return ctx;
+    }
+
+    it('has the documented default timing', () => {
+        expect(DEFAULT_SCAN_TIMING).to.deep.equal({
+            opTimeoutMs: 5000,
+            retryDelaysMs: [2000, 5000, 10000],
+            externalStopDebounceMs: 2000,
+        });
+    });
+
+    it('starts once and logs "BLE scan started" once', async () => {
+        const { noble, logs, scanner } = make();
+        await scanner.start(noop);
+        await scanner.start(noop);
+        expect(noble.startCalls).to.equal(1);
+        expect(noble.startArgs).to.deep.equal([[], true]);
+        expect(logs.info).to.deep.equal(['BLE scan started']);
+        expect(scanner.isScanning()).to.equal(true);
+    });
+
+    it('a start that never settles fails after opTimeoutMs and resets noble with one stop', async () => {
+        const { noble, scanner } = make();
+        noble.startImpl = never;
+        const error = await rejection(scanner.start(noop));
+        expect(error.message).to.match(/BLE scan start timed out after 50 ms/);
+        expect(noble.stopCalls).to.equal(1);
+        expect(scanner.isScanning()).to.equal(false);
+    });
+
+    it('retries after the configured delays and recovers', async () => {
+        const { noble, logs, scanner, failed } = make();
+        let n = 0;
+        noble.startImpl = () => (++n <= 2 ? Promise.reject(new Error('Command Disallowed (0xc)')) : Promise.resolve());
+        const error = await rejection(scanner.start(noop));
+        expect(error.message).to.equal('Command Disallowed (0xc)');
+        await sleep(300);
+        expect(scanner.isScanning()).to.equal(true);
+        expect(noble.startCalls).to.equal(3);
+        expect(logs.warn).to.deep.equal([]);
+        expect(failed).to.deep.equal([]);
+        expect(logs.info).to.deep.equal(['BLE scan started']);
+    });
+
+    it('reports once when the scan cannot be started', async () => {
+        const { noble, logs, scanner, failed } = make();
+        noble.startImpl = () => Promise.reject(new Error('Command Disallowed (0xc)'));
+        await rejection(scanner.start(noop));
+        await sleep(500);
+        expect(noble.startCalls).to.equal(4);
+        expect(failed).to.have.length(1);
+        expect(failed[0]).to.contain('Command Disallowed (0xc)');
+        expect(logs.warn).to.have.length(1);
+        await sleep(200);
+        expect(noble.startCalls).to.equal(4);
+        expect(failed).to.have.length(1);
+    });
+
+    it('stop() cancels pending retries and resets the failure counter', async () => {
+        const { noble, scanner, failed } = make();
+        noble.startImpl = () => Promise.reject(new Error('Command Disallowed (0xc)'));
+        await rejection(scanner.start(noop));
+        await scanner.stop();
+        await sleep(200);
+        expect(noble.startCalls).to.equal(1);
+        expect(failed).to.deep.equal([]);
+        // A new start() begins the series again.
+        await rejection(scanner.start(noop));
+        await sleep(500);
+        expect(noble.startCalls).to.equal(1 + 4);
+        expect(failed).to.have.length(1);
+    });
+
+    it('an external scanStop is only noted and restarted after the debounce', async () => {
+        const { noble, logs, scanner } = make();
+        await scanner.start(noop);
+        noble.emit('scanStop');
+        expect(scanner.isScanning()).to.equal(false);
+        await sleep(40);
+        expect(noble.startCalls).to.equal(1);
+        await sleep(160);
+        expect(noble.startCalls).to.equal(2);
+        expect(scanner.isScanning()).to.equal(true);
+        expect(logs.info).to.deep.equal(['BLE scan started']);
+    });
+
+    it('repeated external stops restart once, after the last one', async () => {
+        const { noble, scanner } = make();
+        await scanner.start(noop);
+        noble.emit('scanStop');
+        await sleep(40);
+        noble.emit('scanStop');
+        await sleep(30);
+        noble.emit('scanStop');
+        await sleep(40); // about 110 ms after the first stop (past its own debounce), 40 after the last
+        expect(noble.startCalls).to.equal(1);
+        await sleep(200);
+        expect(noble.startCalls).to.equal(2);
+    });
+
+    it('no restart while suspended', async () => {
+        const { noble, scanner } = make();
+        await scanner.start(noop);
+        noble.emit('scanStop');
+        await scanner.suspend();
+        await sleep(200);
+        expect(noble.startCalls).to.equal(1);
+        expect(scanner.isScanning()).to.equal(false);
+        await scanner.resume();
+        expect(noble.startCalls).to.equal(2);
+        expect(scanner.isScanning()).to.equal(true);
+    });
+
+    it('stop logs "BLE scan stopped" at info; suspend and resume only at debug', async () => {
+        const { logs, scanner } = make();
+        await scanner.start(noop);
+        await scanner.suspend();
+        await scanner.resume();
+        expect(logs.info).to.deep.equal(['BLE scan started']);
+        expect(logs.debug).to.include('BLE scan paused');
+        expect(logs.debug).to.include('BLE scan resumed');
+        await scanner.stop();
+        expect(logs.info).to.deep.equal(['BLE scan started', 'BLE scan stopped']);
+        expect(scanner.isScanning()).to.equal(false);
+        await scanner.stop();
+        expect(logs.info).to.have.length(2);
+        // A new start() announces itself again.
+        await scanner.start(noop);
+        expect(logs.info).to.deep.equal(['BLE scan started', 'BLE scan stopped', 'BLE scan started']);
+    });
+
+    it('a stop that never settles still resolves after opTimeoutMs', async () => {
+        const { noble, scanner } = make();
+        await scanner.start(noop);
+        noble.stopImpl = never;
+        const t0 = Date.now();
+        await scanner.stop();
+        expect(Date.now() - t0).to.be.below(150);
+        expect(scanner.isScanning()).to.equal(false);
+    });
+
+    it('not powered on: fails without retries', async () => {
+        const { noble, scanner, failed } = make();
+        noble.state = 'poweredOff';
+        const error = await rejection(scanner.start(noop));
+        expect(error.code).to.equal('RADIO_UNAVAILABLE');
+        expect(error.message).to.equal('Bluetooth adapter not powered on (state=poweredOff)');
+        await sleep(200);
+        expect(noble.startCalls).to.equal(0);
+        expect(failed).to.deep.equal([]);
+        noble.state = 'poweredOn';
+        noble.emit('stateChange', 'poweredOn');
+        await sleep(30);
+        expect(noble.startCalls).to.equal(1);
+        expect(scanner.isScanning()).to.equal(true);
+    });
+
+    it('onChange fires when scanning flips', async () => {
+        const seen = [];
+        let ref = null;
+        const { scanner } = make({ onChange: () => seen.push(ref.isScanning()) });
+        ref = scanner;
+        await scanner.start(noop);
+        await scanner.suspend();
+        await scanner.resume();
+        await scanner.stop();
+        expect(seen).to.deep.equal([true, false, true, false]);
+    });
+
+    it('delivers normalised advertisements to the handler', async () => {
+        const { noble, scanner } = make();
+        const seen = [];
+        await scanner.start(adv => seen.push(adv));
+        noble.emit('discover', {
+            address: 'AA:BB:CC:DD:EE:FF',
+            addressType: 'public',
+            rssi: -60,
+            advertisement: { localName: 'x', manufacturerData: Buffer.from('0102', 'hex') },
+        });
+        expect(seen).to.have.length(1);
+        expect(seen[0].address).to.equal('aa:bb:cc:dd:ee:ff');
+        expect(seen[0].rssi).to.equal(-60);
+    });
+});

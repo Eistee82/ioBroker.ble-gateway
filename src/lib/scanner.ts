@@ -13,7 +13,15 @@
 // never restarts it — the GATT proxy pauses the scan around each connect and
 // the scanner brings it back afterwards. If noble stops the scan on its own,
 // or the controller comes back after a power loss, the scanner reconciles too.
+//
+// Robustness: noble can leave start/stop promises pending forever (a known
+// problem when the controller refuses a command), so both are bounded by a
+// timeout. A failed start resets noble with one stop and is retried after
+// growing delays; when the last retry fails the scanner reports once and gives
+// up (the owner decides what to do, e.g. restart the radio process). Scan stops
+// caused by the stack are only noted and reconciled after a quiet period.
 
+import { GatewayError } from './errors';
 import type { AdapterTimers } from './timers';
 
 interface MinimalLogger {
@@ -39,6 +47,29 @@ export interface Advertisement {
 /** Receives every advertisement while scanning, plus noble's peripheral object for it. */
 export type AdvertisementHandler = (adv: Advertisement, peripheral: any) => void;
 
+export interface ScanTiming {
+    /** Timeout of one scan start or stop call into noble. */
+    opTimeoutMs: number;
+    /** Waits before the 1st, 2nd, ... retry of a failed start. */
+    retryDelaysMs: number[];
+    /** Quiet time after the last stop caused by the stack before the scan is restarted. */
+    externalStopDebounceMs: number;
+}
+
+export const DEFAULT_SCAN_TIMING: ScanTiming = {
+    opTimeoutMs: 5000,
+    retryDelaysMs: [2000, 5000, 10000],
+    externalStopDebounceMs: 2000,
+};
+
+export interface ScannerOptions {
+    timing?: Partial<ScanTiming>;
+    /** Called once when the scan could not be started even after all retries. */
+    onScanFailed?: (reason: string) => void;
+    /** Called on every change of isScanning(). */
+    onChange?: () => void;
+}
+
 export class BleScanner {
     private readonly noble: any;
     private readonly log: MinimalLogger;
@@ -46,8 +77,16 @@ export class BleScanner {
     private scanning = false;
     private wanted = false;
     private suspendCount = 0;
-    // The last stop was a pause (suspend) — the next start is logged as "resumed".
-    private pausedLogged = false;
+    // "BLE scan started" was logged and no stop() followed: later (re)starts are debug only.
+    private announced = false;
+    private readonly timing: ScanTiming;
+    private readonly onScanFailed?: (reason: string) => void;
+    private readonly onChange?: () => void;
+    // Failed starts in a row (the retry delays are indexed by it) and the pending timers.
+    private failedStarts = 0;
+    private failureReported = false;
+    private retryTimer: ioBroker.Timeout | undefined;
+    private debounceTimer: ioBroker.Timeout | undefined;
     // Reconcile steps run strictly one after another, so concurrent callers can
     // neither start noble twice nor leave a scan running.
     private ops: Promise<void> = Promise.resolve();
@@ -57,19 +96,22 @@ export class BleScanner {
     private scanStartedAt = 0;
     private lastAdvAt = 0;
 
-    public constructor(noble: any, log: MinimalLogger, timers: AdapterTimers) {
+    public constructor(noble: any, log: MinimalLogger, timers: AdapterTimers, options: ScannerOptions = {}) {
         this.noble = noble;
         this.log = log;
         this.timers = timers;
+        this.timing = { ...DEFAULT_SCAN_TIMING, ...options.timing };
+        this.onScanFailed = options.onScanFailed;
+        this.onChange = options.onChange;
         if (typeof noble?.on === 'function') {
             // noble stops the scan by itself before every connect (and on some
             // controller errors) without telling us — bring it back if wanted.
             noble.on('scanStop', () => this.handleExternalScanStop());
             noble.on('stateChange', (s: string) => {
                 if (s === 'poweredOn') {
-                    void this.reconcile();
+                    this.reconcileInBackground();
                 } else if (this.scanning) {
-                    this.scanning = false;
+                    this.setScanning(false);
                     this.detachDiscover();
                 }
             });
@@ -169,6 +211,10 @@ export class BleScanner {
     /** No longer want scanning. The HCI socket stays bound but idle. */
     public stop(): Promise<void> {
         this.wanted = false;
+        this.failedStarts = 0;
+        this.failureReported = false;
+        this.clearTimer('retryTimer');
+        this.clearTimer('debounceTimer');
         return this.reconcile();
     }
 
@@ -201,24 +247,85 @@ export class BleScanner {
         } else if (!shouldScan && this.scanning) {
             await this.doStop();
         }
+        if (!this.wanted && this.announced) {
+            this.announced = false;
+            this.log.info('BLE scan stopped');
+        }
+    }
+
+    private reconcileInBackground(): void {
+        this.reconcile().catch(e => this.log.debug(`BLE scan reconcile failed: ${(e as Error).message}`));
+    }
+
+    private clearTimer(name: 'retryTimer' | 'debounceTimer'): void {
+        if (this[name] !== undefined) {
+            this.timers.clearTimeout(this[name]);
+            this[name] = undefined;
+        }
+    }
+
+    private setScanning(value: boolean): void {
+        if (this.scanning === value) {
+            return;
+        }
+        this.scanning = value;
+        try {
+            this.onChange?.();
+        } catch (e) {
+            this.log.debug(`BLE scan onChange failed: ${(e as Error).message}`);
+        }
+    }
+
+    /** Run a noble call, but give up waiting for it after the operation timeout. */
+    private withTimeout(work: () => Promise<unknown>, what: string): Promise<void> {
+        const ms = this.timing.opTimeoutMs;
+        return new Promise<void>((resolve, reject) => {
+            const timer = this.timers.setTimeout(() => {
+                reject(new GatewayError('TIMEOUT', `BLE scan ${what} timed out after ${ms} ms`));
+            }, ms);
+            // A promise that settles after the timeout must not end up unhandled.
+            new Promise<unknown>(res => res(work())).then(
+                () => {
+                    this.timers.clearTimeout(timer);
+                    resolve();
+                },
+                e => {
+                    this.timers.clearTimeout(timer);
+                    reject(e instanceof Error ? e : new Error(String(e)));
+                },
+            );
+        });
     }
 
     private handleExternalScanStop(): void {
-        if (!this.scanning) {
-            return; // our own doStop() — it cleared the flag before stopping
+        const wasScanning = this.scanning;
+        if (wasScanning) {
+            // Our own doStop() clears the flag before stopping, so this one came from the stack.
+            this.setScanning(false);
+            this.detachDiscover();
+            this.log.debug('BLE scan was stopped by the stack');
         }
-        this.scanning = false;
-        this.detachDiscover();
-        this.log.debug('BLE scan was stopped by the stack — reconciling');
-        void this.reconcile();
+        // Only note it. Restart after a quiet period; every further stop pushes
+        // the restart back, so a stack that keeps stopping is not fought.
+        if (wasScanning || this.debounceTimer !== undefined) {
+            this.clearTimer('debounceTimer');
+            this.debounceTimer = this.timers.setTimeout(() => {
+                this.debounceTimer = undefined;
+                this.reconcileInBackground();
+            }, this.timing.externalStopDebounceMs);
+        }
     }
 
     private async doStart(): Promise<void> {
         if (!this.isPoweredOn()) {
             // No waiting here: that would block every queued step. The
             // stateChange listener reconciles once the controller is back.
-            throw new Error(`Bluetooth adapter not powered on (state=${this.getPowerState()})`);
+            throw new GatewayError(
+                'RADIO_UNAVAILABLE',
+                `Bluetooth adapter not powered on (state=${this.getPowerState()})`,
+            );
         }
+        this.clearTimer('retryTimer');
         this.onDiscover = (p: any): void => {
             this.lastAdvAt = Date.now();
             const cb = this.onAdv;
@@ -253,19 +360,59 @@ export class BleScanner {
         };
         this.noble.on('discover', this.onDiscover);
         try {
-            await this.noble.startScanningAsync([], true);
+            await this.withTimeout(() => this.noble.startScanningAsync([], true), 'start');
         } catch (e) {
             this.detachDiscover();
+            await this.resetNoble();
+            this.handleStartFailure(e instanceof Error ? e : new Error(String(e)));
             throw e;
         }
-        this.scanning = true;
+        this.failedStarts = 0;
+        this.failureReported = false;
         this.scanStartedAt = Date.now();
-        // Pauses around a GATT connect are routine — keep them out of the info log.
-        if (this.pausedLogged) {
-            this.pausedLogged = false;
+        this.setScanning(true);
+        if (this.announced) {
+            // Restart after a pause or a stop by the stack — routine, keep it out of the info log.
             this.log.debug('BLE scan resumed');
         } else {
+            this.announced = true;
             this.log.info('BLE scan started');
+        }
+    }
+
+    // After a failed or timed-out start noble may still believe it is scanning
+    // (or starting); one stop clears that flag. Errors do not matter here.
+    private async resetNoble(): Promise<void> {
+        try {
+            await this.withTimeout(() => this.noble.stopScanningAsync(), 'stop');
+        } catch {
+            // ignore
+        }
+    }
+
+    private handleStartFailure(e: Error): void {
+        if (!this.wanted) {
+            return;
+        }
+        const delay = this.timing.retryDelaysMs[this.failedStarts];
+        if (delay !== undefined) {
+            this.failedStarts++;
+            this.log.debug(`BLE scan start failed (${e.message}) — retrying in ${delay} ms`);
+            this.clearTimer('retryTimer');
+            this.retryTimer = this.timers.setTimeout(() => {
+                this.retryTimer = undefined;
+                this.reconcileInBackground();
+            }, delay);
+            return;
+        }
+        if (!this.failureReported) {
+            this.failureReported = true;
+            this.log.warn(`BLE scan could not be started: ${e.message}`);
+            try {
+                this.onScanFailed?.(e.message);
+            } catch (err) {
+                this.log.debug(`BLE scan onScanFailed failed: ${(err as Error).message}`);
+            }
         }
     }
 
@@ -286,18 +433,14 @@ export class BleScanner {
         this.detachDiscover();
         // Clear the flag before stopping, so our own scanStop event is not
         // mistaken for an external one.
-        this.scanning = false;
+        this.setScanning(false);
         try {
-            await this.noble.stopScanningAsync();
-            if (this.wanted && this.suspendCount > 0) {
-                this.pausedLogged = true;
+            await this.withTimeout(() => this.noble.stopScanningAsync(), 'stop');
+            if (this.wanted) {
                 this.log.debug('BLE scan paused');
-            } else {
-                this.pausedLogged = false;
-                this.log.info('BLE scan stopped');
             }
-        } catch {
-            // ignore
+        } catch (e) {
+            this.log.debug(`BLE scan stop failed: ${(e as Error).message}`);
         }
     }
 }

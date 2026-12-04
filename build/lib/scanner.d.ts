@@ -22,6 +22,22 @@ export interface Advertisement {
 }
 /** Receives every advertisement while scanning, plus noble's peripheral object for it. */
 export type AdvertisementHandler = (adv: Advertisement, peripheral: any) => void;
+export interface ScanTiming {
+    /** Timeout of one scan start or stop call into noble. */
+    opTimeoutMs: number;
+    /** Waits before the 1st, 2nd, ... retry of a failed start. */
+    retryDelaysMs: number[];
+    /** Quiet time after the last stop caused by the stack before the scan is restarted. */
+    externalStopDebounceMs: number;
+}
+export declare const DEFAULT_SCAN_TIMING: ScanTiming;
+export interface ScannerOptions {
+    timing?: Partial<ScanTiming>;
+    /** Called once when the scan could not be started even after all retries. */
+    onScanFailed?: (reason: string) => void;
+    /** Called on every change of isScanning(). */
+    onChange?: () => void;
+}
 export declare class BleScanner {
     private readonly noble;
     private readonly log;
@@ -29,13 +45,20 @@ export declare class BleScanner {
     private scanning;
     private wanted;
     private suspendCount;
-    private pausedLogged;
+    private announced;
+    private readonly timing;
+    private readonly onScanFailed?;
+    private readonly onChange?;
+    private failedStarts;
+    private failureReported;
+    private retryTimer;
+    private debounceTimer;
     private ops;
     private onAdv;
     private onDiscover;
     private scanStartedAt;
     private lastAdvAt;
-    constructor(noble: any, log: MinimalLogger, timers: AdapterTimers);
+    constructor(noble: any, log: MinimalLogger, timers: AdapterTimers, options?: ScannerOptions);
     getPowerState(): string;
     isPoweredOn(): boolean;
     isScanning(): boolean;
@@ -63,8 +86,15 @@ export declare class BleScanner {
     resume(): Promise<void>;
     private reconcile;
     private sync;
+    private reconcileInBackground;
+    private clearTimer;
+    private setScanning;
+    /** Run a noble call, but give up waiting for it after the operation timeout. */
+    private withTimeout;
     private handleExternalScanStop;
     private doStart;
+    private resetNoble;
+    private handleStartFailure;
     private detachDiscover;
     private doStop;
 }
