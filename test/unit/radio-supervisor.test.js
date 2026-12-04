@@ -292,6 +292,49 @@ describe('RadioSupervisor', () => {
         await waitFor(() => child.killedWith === 'SIGKILL', 500, 'kill');
     });
 
+    it('a blocked adapter still kills a hung worker after enough unblocked time', async () => {
+        // A virtual clock: the adapter is blocked for 2 x checkIntervalMs at every check round.
+        let clock = 1000000;
+        const queue = [];
+        const fake = {
+            setTimeout: (cb, ms) => {
+                const t = { at: clock + ms, cb, live: true };
+                queue.push(t);
+                return t;
+            },
+            clearTimeout: t => {
+                if (t) {
+                    t.live = false;
+                }
+            },
+            delay: () => Promise.resolve(),
+        };
+        const sup = setup({
+            timers: fake,
+            now: () => clock,
+            timing: { heartbeatTimeoutMs: 3000, checkIntervalMs: 1000, startupTimeoutMs: 1e9, offStartupTimeoutMs: 1e9 },
+            childOptions: () => ({ autoState: '' }),
+        });
+        await sup.start();
+        const child = children[0];
+        child.hbOn = false;
+        const start = clock;
+        let rounds = 0;
+        while (!child.killedWith && rounds < 50) {
+            const live = queue.filter(t => t.live);
+            const next = live.reduce((a, b) => (b.at < a.at ? b : a));
+            next.live = false;
+            clock = Math.max(clock, next.at) + 2000;
+            rounds++;
+            next.cb();
+        }
+        expect(child.killedWith).to.equal('SIGKILL');
+        // only the unblocked time counts: 1 s per round, killed after more than 3 s of it
+        expect(rounds).to.be.within(4, 5);
+        expect(clock - start).to.be.above(3 * 3000);
+        expect(sup.status().lastRestart.reason).to.match(/no heartbeat/);
+    });
+
     it('filters survive a restart', async () => {
         const sup = setup();
         const child = await ready(sup);
