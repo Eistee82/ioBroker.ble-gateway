@@ -71,6 +71,11 @@ export function toGatewayError(e: unknown): GatewayError {
     if (disc) {
         return new GatewayError('LINK_FAILED', message, { hciStatus: parseInt(disc[1], 10) });
     }
+    // noble's texts for a controller that was lost: a connect or an operation cut short by its cleanup, and
+    // a connect refused while the adapter is not powered on.
+    if (/^(?:Disconnected )?cleanup$/.test(message) || /^Cannot connect while adapter state is /.test(message)) {
+        return new GatewayError('RADIO_UNAVAILABLE', message);
+    }
     return new GatewayError('INTERNAL', message);
 }
 

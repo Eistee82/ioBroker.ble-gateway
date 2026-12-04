@@ -29,6 +29,16 @@ describe('errors', () => {
             code: 'LINK_FAILED',
             hciStatus: 62,
         }));
+    it('classifies what noble says about a controller that went away as RADIO_UNAVAILABLE, text unchanged', () => {
+        for (const msg of [
+            'cleanup',
+            'Disconnected cleanup',
+            'Cannot connect while adapter state is poweredOff (not poweredOn)',
+        ]) {
+            expect(toErrorPayload(new Error(msg))).to.deep.equal({ error: msg, code: 'RADIO_UNAVAILABLE' });
+            expect(HOYMILES_RETRY_RE.test(msg), msg).to.equal(false);
+        }
+    });
     it('maps other errors and strings to INTERNAL', () => {
         expect(toErrorPayload(new Error('boom'))).to.deep.equal({ error: 'boom', code: 'INTERNAL' });
         expect(toErrorPayload('text')).to.deep.equal({ error: 'text', code: 'INTERNAL' });
