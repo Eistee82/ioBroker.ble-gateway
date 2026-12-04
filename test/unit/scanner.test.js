@@ -319,4 +319,47 @@ describe('BleScanner', () => {
         noble.emit('discover', { address: 'aa:bb:cc:dd:ee:ff', rssi: -50, advertisement: {} });
         expect(seen).to.have.length(1);
     });
+
+    it('a null serviceData entry does not make noble.emit throw', async () => {
+        const { noble, scanner } = make();
+        await scanner.start(noop);
+        const bad = { address: 'aa:bb:cc:dd:ee:ff', advertisement: { serviceData: [null] } };
+        expect(() => noble.emit('discover', bad)).to.not.throw();
+    });
+
+    it('an exception of the advertisement callback does not reach noble and is counted', async () => {
+        const { noble, scanner, logs } = make();
+        await scanner.start(() => {
+            throw new Error('boom');
+        });
+        const ad = { address: 'aa:bb:cc:dd:ee:ff', rssi: -50, advertisement: {} };
+        expect(() => noble.emit('discover', ad)).to.not.throw();
+        expect(() => noble.emit('discover', ad)).to.not.throw();
+        expect(logs.debug.filter(m => /unusable peripheral/.test(m))).to.have.length(1);
+    });
+
+    it('poweredOff while scanning makes silentMs positive; poweredOn and a successful start bring it back to 0', async () => {
+        const { noble, scanner } = make();
+        await scanner.start(noop);
+        noble.state = 'poweredOff';
+        noble.emit('stateChange', 'poweredOff');
+        await sleep(150);
+        expect(scanner.isScanning()).to.equal(false);
+        expect(scanner.silentMs()).to.be.at.least(100);
+        noble.state = 'poweredOn';
+        noble.emit('stateChange', 'poweredOn');
+        await sleep(40);
+        expect(scanner.isScanning()).to.equal(true);
+        expect(scanner.silentMs()).to.be.lessThan(100);
+    });
+
+    it('after all retries failed, stop() makes silentMs 0', async () => {
+        const { noble, scanner } = make();
+        noble.startImpl = () => Promise.reject(new Error('refused'));
+        await rejection(scanner.start(noop));
+        await sleep(300);
+        expect(scanner.silentMs()).to.be.greaterThan(0);
+        await scanner.stop();
+        expect(scanner.silentMs()).to.equal(0);
+    });
 });

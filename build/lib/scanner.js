@@ -57,6 +57,8 @@ class BleScanner {
     // Since when the scan has been down although it is wanted and not suspended (0 = not down).
     downSince = 0;
     lastDiscoverErrorAt = 0;
+    // Unusable peripherals since the last debug line.
+    discoverErrors = 0;
     constructor(noble, log, timers, options = {}) {
         this.noble = noble;
         this.log = log;
@@ -314,12 +316,15 @@ class BleScanner {
     }
     // Debug line for a noble peripheral that could not be normalised, at most once a minute.
     logDiscoverError(e) {
+        this.discoverErrors++;
         const now = Date.now();
         if (now - this.lastDiscoverErrorAt < 60000) {
             return;
         }
         this.lastDiscoverErrorAt = now;
-        this.log.debug(`Advertisement of an unusable peripheral ignored: ${e instanceof Error ? e.message : String(e)}`);
+        const count = this.discoverErrors;
+        this.discoverErrors = 0;
+        this.log.debug(`Advertisement of an unusable peripheral ignored (${count} since the last note): ${e instanceof Error ? e.message : String(e)}`);
     }
     async doStart() {
         if (!this.isPoweredOn()) {
