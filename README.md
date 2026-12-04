@@ -219,7 +219,8 @@ into your own adapter**. It handles subscribe/unsubscribe, converts HEX back to
 `system.adapter.ble-gateway.0.alive`, so `stateChange` must be forwarded to
 `handleStateChange()`). If the gateway is not running yet, subscriptions are sent
 as soon as it starts; open GATT connections are reported via `onDisconnect` when
-it stops. The errors it throws carry `code` and the additional fields. An optional third constructor argument `onConnectionChange(connected)`
+it stops.
+The errors it throws carry `code` and the additional fields. An optional third constructor argument `onConnectionChange(connected)`
 tells you when the gateway confirmed a subscription or went away.
 Its timeouts run on the adapter's own `setTimeout`/`clearTimeout`, which
 js-controller clears when the adapter stops; a mock adapter in your unit tests

@@ -763,6 +763,33 @@ describe('RadioSupervisor', () => {
         expect(n).to.equal(2);
     });
 
+    it('requests that wait through the backoff after a failed spawn get RADIO_RESTART', async () => {
+        const sup = setup({
+            timing: { readyWaitMs: 60, backoffMs: [500] },
+            spawn: () => {
+                throw new Error('spawn EAGAIN');
+            },
+        });
+        await sup.start();
+        const e = await failure(sup.request('gattConnect', 'h.0', { address: ADDR }));
+        expect(e.code).to.equal('RADIO_RESTART');
+        expect(e.message).to.equal(RADIO_RESTARTING);
+    });
+
+    it('stop() right after start() clears the startup timer', async () => {
+        const sup = setup({
+            timing: { startupTimeoutMs: 100, offStartupTimeoutMs: 100 },
+            childOptions: () => ({ autoState: '' }),
+        });
+        await sup.start();
+        await sup.stop();
+        const logged = logs.length;
+        await sleep(250);
+        expect(children).to.have.length(1);
+        expect(logs.length).to.equal(logged);
+        expect(warns(/restarts in/)).to.have.length(0);
+    });
+
     it('spawn errors are restarts too', async () => {
         const sup = setup();
         const child = await ready(sup);

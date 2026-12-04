@@ -372,7 +372,8 @@ export class RadioSupervisor {
         try {
             this.spawnChild(hci);
         } catch (e) {
-            // No child exists yet: the wait series continues without kill.
+            // No child exists yet: the wait series continues without kill. It is a restart for the waiting requests.
+            this.restartedSinceReady = true;
             const wait = this.nextWait();
             this.log.warn(`Bluetooth radio process cannot start, retry in ${wait / 1000} s: ${errorText(e)}`);
             this.setState('restarting');

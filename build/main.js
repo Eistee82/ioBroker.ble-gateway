@@ -154,7 +154,6 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
     stopping = false;
     registry = new subscriptions_1.SubscriptionRegistry();
     radio;
-    // The controller the radio process was started for (the first start fixes it).
     // The controller that was announced as used (js-controller 8).
     claimedHci = -1;
     // Late replies that were ignored since the last debug line.
