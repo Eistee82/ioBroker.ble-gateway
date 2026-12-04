@@ -554,18 +554,28 @@ class BleGatewayAdapter extends Adapter {
 
         let scanning = false;
         let reason = '';
+        let notReady = true;
         try {
             await this.startRadio();
             scanning = await this.radio.setFilters(this.registry.filters());
             if (!scanning) {
                 const status = this.radio.status();
-                reason = `radio process ${status.state}, controller ${this.radio.controllerInfo().powerState}`;
+                const power = this.radio.controllerInfo().powerState;
+                reason = `radio process ${status.state}, controller ${power}`;
+                notReady = status.state !== 'ready' || power !== 'poweredOn';
             }
         } catch (e) {
             reason = errorText(e);
         }
         if (!scanning) {
-            this.log.warn(`Subscription ${key} is registered, but the BLE scan is not running yet: ${reason}`);
+            // A scan that only pauses (GATT connect, debounced restart) is not worth a warning;
+            // the engine's silence watchdog covers one that stays down.
+            const text = `Subscription ${key} is registered, but the BLE scan is not running yet: ${reason}`;
+            if (notReady) {
+                this.log.warn(text);
+            } else {
+                this.log.debug(text);
+            }
         }
         this.log.info(`Subscribed ${key} (filter: ${JSON.stringify(filter)})`);
         this.reply(obj, { ok: true, controller: this.radio.controllerInfo() });
