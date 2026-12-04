@@ -80,6 +80,14 @@ button showing active subscriptions.
 
 Send these from your adapter with `this.sendTo('ble-gateway.0', command, payload, cb)`.
 
+**Never answer a message whose `callback.ack` is `true`.** It is a late reply to a
+request that nobody waits for any more (its `sendTo` timed out, or the sender
+restarted), not a request. js-controller delivers it to your `message` handler as an
+ordinary message. If you answer it, the other side gets another late reply, and two
+adapters that both answer unknown commands bounce such a message back and forth
+forever. The gateway ignores these messages, and `BleGatewayClient.handleMessage()`
+swallows them for you (it returns `true`) when they come from the gateway.
+
 ### `subscribe`
 ```js
 sendTo('ble-gateway.0', 'subscribe', {
@@ -287,6 +295,7 @@ service UUID as plain string, like before.
 * The scan start and stop have timeouts, a failed start is retried, and foreign scan stops are debounced
 * Retries and pauses are left to the controlling adapter; the gateway blocks no device
 * Linux only (the macOS entry was wrong); the scan is active, not passive
+* Replies that arrive after their request was given up (`callback.ack` true) are ignored by the gateway and swallowed by the client helper, so two adapters cannot bounce a message back and forth forever; the README states the rule for adapter authors
 
 ### 0.2.1 (2026-12-02)
 * (@GermanBluefox) The settings page is translated into all languages (the translation files held texts of another adapter)
