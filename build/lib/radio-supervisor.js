@@ -107,6 +107,8 @@ class RadioSupervisor {
     startupTimer;
     // Restarts in a row of a radio that was never ready (only the first one is warned about).
     neverReadyRestarts = 0;
+    // A restart happened since the radio was last ready.
+    restartedSinceReady = false;
     constructor(options) {
         this.opts = options;
         this.log = options.log;
@@ -388,6 +390,7 @@ class RadioSupervisor {
         if (neverReady) {
             this.neverReadyRestarts++;
         }
+        this.restartedSinceReady = true;
         this.restarts++;
         this.lastRestart = { ts: this.now(), reason };
         if (this.linkAddress) {
@@ -535,6 +538,7 @@ class RadioSupervisor {
             this.startupTimer = undefined;
             if (this.state !== 'ready') {
                 this.neverReadyRestarts = 0;
+                this.restartedSinceReady = false;
                 this.setState('ready');
                 this.releaseWaiters(child);
                 this.syncFilters(child);
@@ -634,7 +638,10 @@ class RadioSupervisor {
             return;
         }
         this.waiters.splice(i, 1);
-        if (this.state === 'restarting') {
+        // RADIO_UNAVAILABLE: the controller is known to be missing or off; otherwise the radio is on its way back.
+        const known = this.state === 'unavailable' ||
+            (!!this.child && this.powerState !== 'unknown' && this.powerState !== 'poweredOn');
+        if (!known && this.restartedSinceReady) {
             req.reject(new errors_1.GatewayError('RADIO_RESTART', errors_1.RADIO_RESTARTING));
         }
         else {

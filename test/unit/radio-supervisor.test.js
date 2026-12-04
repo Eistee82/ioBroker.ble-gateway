@@ -565,6 +565,45 @@ describe('RadioSupervisor', () => {
         });
     });
 
+    describe('requests that wait through a restart', () => {
+        it('time out with RADIO_RESTART while the next worker has not reported poweredOn', async () => {
+            const sup = setup({
+                timing: { backoffMs: [10] },
+                childOptions: i => (i === 1 ? { autoState: '' } : {}),
+            });
+            const child = await ready(sup);
+            child.msg({ t: 'fail', reason: 'x' });
+            const open = failure(sup.request('gattRead', 'h.0', { connectionId: 'gatt1' }));
+            await waitFor(() => children.length === 2, 500, 'second child');
+            expect(sup.status().state).to.equal('starting');
+            const e = await open;
+            expect(e.code).to.equal('RADIO_RESTART');
+            expect(e.message).to.equal(RADIO_RESTARTING);
+        });
+
+        it('time out with RADIO_UNAVAILABLE while the next worker reports poweredOff', async () => {
+            const sup = setup({
+                timing: { backoffMs: [10] },
+                childOptions: i => (i === 1 ? { autoState: 'poweredOff' } : {}),
+            });
+            const child = await ready(sup);
+            child.msg({ t: 'fail', reason: 'x' });
+            const open = failure(sup.request('gattRead', 'h.0', { connectionId: 'gatt1' }));
+            await waitFor(() => children.length === 2, 500, 'second child');
+            const e = await open;
+            expect(e.code).to.equal('RADIO_UNAVAILABLE');
+            expect(e.message).to.equal('Bluetooth adapter not powered on (state=poweredOff)');
+        });
+
+        it('a first start that was never ready keeps RADIO_UNAVAILABLE', async () => {
+            const sup = setup({ childOptions: () => ({ autoState: '' }) });
+            await sup.start();
+            const e = await failure(sup.request('gattConnect', 'h.0', { address: ADDR }));
+            expect(e.code).to.equal('RADIO_UNAVAILABLE');
+            expect(e.message).to.equal('Bluetooth radio process is not ready');
+        });
+    });
+
     it('requests wait for readiness, then RADIO_UNAVAILABLE', async () => {
         const sup = setup({ childOptions: () => ({ autoState: 'poweredOff' }) });
         await sup.start();

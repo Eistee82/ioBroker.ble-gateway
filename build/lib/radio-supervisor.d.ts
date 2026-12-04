@@ -107,6 +107,7 @@ export declare class RadioSupervisor {
     private restartTimer;
     private startupTimer;
     private neverReadyRestarts;
+    private restartedSinceReady;
     constructor(options: RadioSupervisorOptions);
     /**
      * Starts the radio process unless it runs; the first call fixes the
