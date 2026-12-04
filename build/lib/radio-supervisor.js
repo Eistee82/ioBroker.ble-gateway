@@ -68,6 +68,8 @@ const MAX_STDERR_LINES = 20;
 const MAX_STDERR_LINE_LENGTH = 2000;
 /** A round of the heartbeat check that comes this much later than planned means the adapter itself was blocked. */
 const BLOCKED_TOLERANCE_MS = 1000;
+/** The longest time the radio process gives the search and the link setup of a connect each. */
+const MAX_CONNECT_PHASE_MS = 60000;
 /** The longest delay a timer takes (32-bit signed). */
 const MAX_TIMER_MS = 2 ** 31 - 1;
 const errorText = (e) => (e instanceof Error ? e.message : String(e));
@@ -284,6 +286,8 @@ class RadioSupervisor {
         catch (e) {
             // No child exists yet: the wait series continues without kill. It is a restart for the waiting requests.
             this.restartedSinceReady = true;
+            this.restarts++;
+            this.lastRestart = { ts: this.now(), reason: `cannot start: ${errorText(e)}` };
             const wait = this.nextWait();
             this.log.warn(`Bluetooth radio process cannot start, retry in ${wait / 1000} s: ${errorText(e)}`);
             this.setState('restarting');
@@ -624,6 +628,16 @@ class RadioSupervisor {
             const scanMs = Number(req.payload?.ms);
             if (Number.isFinite(scanMs) && scanMs > 0) {
                 ms += Math.min(scanMs, radio_protocol_1.MAX_DIAG_MS);
+            }
+        }
+        if (req.method === 'gattConnect') {
+            // The radio process may take the times the request asked for (each at most 60 s).
+            const p = req.payload;
+            for (const value of [p?.discoverTimeoutMs, p?.connectTimeoutMs]) {
+                const asked = parseInt(String(value), 10);
+                if (Number.isFinite(asked) && asked > 0) {
+                    ms += Math.min(asked, MAX_CONNECT_PHASE_MS);
+                }
             }
         }
         // Timers longer than 32 bits throw (js-controller) or fire at once (Node).

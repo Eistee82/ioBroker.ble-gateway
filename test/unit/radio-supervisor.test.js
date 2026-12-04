@@ -796,6 +796,9 @@ describe('RadioSupervisor', () => {
         });
         await sup.start();
         expect(warns(/cannot start.*spawn EAGAIN/)).to.have.length(1);
+        // a failed spawn is a restart like the others in the status
+        expect(sup.status().restarts).to.equal(1);
+        expect(sup.status().lastRestart.reason).to.match(/cannot start.*spawn EAGAIN/);
         await waitFor(() => sup.isReady(), 500, 'ready');
         expect(n).to.equal(2);
     });
@@ -895,6 +898,18 @@ describe('RadioSupervisor', () => {
         const id = child.reqs('diagScan')[0].id;
         child.msg({ t: 'res', id, result: [{ address: ADDR, localName: 'x', rssi: -50 }] });
         expect(await p).to.have.length(1);
+    });
+
+    it('the safety timeout of a connect includes the times it asked for', async () => {
+        const sup = setup({ timing: { requestSafetyMs: 50 } });
+        const child = await ready(sup);
+        const p = sup.request('gattConnect', 'h.0', { address: ADDR, discoverTimeoutMs: 100, connectTimeoutMs: 100 });
+        await sleep(120);
+        child.msg({ t: 'res', id: child.reqs('gattConnect')[0].id, result: { connectionId: 'gatt1' } });
+        expect(await p).to.deep.equal({ connectionId: 'gatt1' });
+        // without the times it asked for, the plain limit applies
+        const e = await failure(sup.request('gattConnect', 'h.0', { address: ADDR }));
+        expect(e.code).to.equal('INTERNAL');
     });
 
     it('ads, pushes and log lines are forwarded', async () => {
