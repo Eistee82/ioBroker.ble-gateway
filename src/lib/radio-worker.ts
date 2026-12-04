@@ -6,6 +6,7 @@
 import { applyNobleHciPatch } from './noble-hci-patch';
 import { HEARTBEAT_INTERVAL_MS, type ParentMessage, type WorkerMessage } from './radio-protocol';
 import { RadioEngine } from './radio-engine';
+import { createIpcSender } from './ipc-send';
 import { GatewayError, toErrorPayload } from './errors';
 
 /** Test hook: when set, this module (absolute path) is loaded instead of noble and nothing is patched. */
@@ -20,17 +21,16 @@ let initialised = false;
 let shuttingDown = false;
 let fataling = false;
 
-/** Sends a message to the adapter; never throws (EPIPE and the like) and tells whether it was handed over. */
-function send(msg: WorkerMessage, callback?: () => void): boolean {
-    try {
-        if (typeof process.send !== 'function') {
-            return false;
-        }
-        return process.send(msg, undefined, undefined, () => callback?.()) !== false;
-    } catch {
-        return false;
+/** Raw IPC send; throws when there is no IPC channel or the channel is broken. */
+function rawSend(msg: WorkerMessage, callback: (err: Error | null) => void): boolean {
+    if (typeof process.send !== 'function') {
+        throw new Error('No IPC channel');
     }
+    return process.send(msg, undefined, undefined, callback);
 }
+
+/** Sends a message to the adapter; never throws (EPIPE and the like) and tells whether it was handed over. */
+const send = createIpcSender(rawSend);
 
 function log(level: 'debug' | 'info' | 'warn' | 'error', msg: string): void {
     send({ t: 'log', level, msg });
@@ -50,7 +50,10 @@ function fatal(what: string, e: unknown): void {
         }
     };
     setTimeout(finish, FATAL_EXIT_CAP_MS);
-    if (!send({ t: 'log', level: 'error', msg: `${what}: ${text}` }, finish)) {
+    // Wait for the send callback or the cap in every case; only a throwing or missing send ends at once.
+    try {
+        rawSend({ t: 'log', level: 'error', msg: `${what}: ${text}` }, finish);
+    } catch {
         finish();
     }
 }

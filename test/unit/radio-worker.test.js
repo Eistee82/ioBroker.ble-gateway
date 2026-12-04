@@ -10,9 +10,9 @@ describe('radio-worker', function () {
     this.timeout(15000);
     const children = [];
 
-    function start() {
+    function start(nobleModule = FAKE_NOBLE) {
         const child = fork(WORKER, [], {
-            env: { ...process.env, IOBROKER_BLE_GATEWAY_TEST_NOBLE: FAKE_NOBLE },
+            env: { ...process.env, IOBROKER_BLE_GATEWAY_TEST_NOBLE: nobleModule },
             silent: true,
         });
         const messages = [];
@@ -97,5 +97,29 @@ describe('radio-worker', function () {
         const r = await Promise.race([w.exited, new Promise(res => setTimeout(() => res('timeout'), 3000))]);
         expect(r).to.not.equal('timeout');
         expect(r.code).to.equal(0);
+    });
+
+    it('a noble that cannot be loaded: sends a log error and exits with code 1', async () => {
+        const w = start(path.join(__dirname, '../helpers/throwing-noble.js'));
+        w.child.send(INIT);
+        const r = await Promise.race([w.exited, new Promise(res => setTimeout(() => res('timeout'), 3000))]);
+        expect(r).to.not.equal('timeout');
+        expect(r.code).to.equal(1);
+        const log = w.messages.find(m => m.t === 'log' && m.level === 'error');
+        expect(log).to.not.equal(undefined);
+        expect(log.msg).to.match(/Radio process cannot start: .*noble cannot be loaded/);
+    });
+
+    it('shutdown exits 0 within 3 s although the scan stop never settles', async () => {
+        const w = start(path.join(__dirname, '../helpers/hanging-noble.js'));
+        w.child.send(INIT);
+        w.child.send({ t: 'req', id: 1, method: 'setFilters', owner: 'h.0', payload: { filters: [{}] } });
+        await waitFor(() => w.messages.find(m => m.t === 'res' && m.id === 1), 3000, 'response');
+        const t0 = Date.now();
+        w.child.send({ t: 'shutdown' });
+        const r = await Promise.race([w.exited, new Promise(res => setTimeout(() => res('timeout'), 3000))]);
+        expect(r).to.not.equal('timeout');
+        expect(r.code).to.equal(0);
+        expect(Date.now() - t0).to.be.lessThan(3000);
     });
 });

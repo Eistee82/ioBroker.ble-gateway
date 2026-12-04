@@ -7,6 +7,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 const noble_hci_patch_1 = require("./noble-hci-patch");
 const radio_protocol_1 = require("./radio-protocol");
 const radio_engine_1 = require("./radio-engine");
+const ipc_send_1 = require("./ipc-send");
 const errors_1 = require("./errors");
 /** Test hook: when set, this module (absolute path) is loaded instead of noble and nothing is patched. */
 const TEST_NOBLE_ENV = 'IOBROKER_BLE_GATEWAY_TEST_NOBLE';
@@ -18,18 +19,15 @@ let engine;
 let initialised = false;
 let shuttingDown = false;
 let fataling = false;
-/** Sends a message to the adapter; never throws (EPIPE and the like) and tells whether it was handed over. */
-function send(msg, callback) {
-    try {
-        if (typeof process.send !== 'function') {
-            return false;
-        }
-        return process.send(msg, undefined, undefined, () => callback?.()) !== false;
+/** Raw IPC send; throws when there is no IPC channel or the channel is broken. */
+function rawSend(msg, callback) {
+    if (typeof process.send !== 'function') {
+        throw new Error('No IPC channel');
     }
-    catch {
-        return false;
-    }
+    return process.send(msg, undefined, undefined, callback);
 }
+/** Sends a message to the adapter; never throws (EPIPE and the like) and tells whether it was handed over. */
+const send = (0, ipc_send_1.createIpcSender)(rawSend);
 function log(level, msg) {
     send({ t: 'log', level, msg });
 }
@@ -47,7 +45,11 @@ function fatal(what, e) {
         }
     };
     setTimeout(finish, FATAL_EXIT_CAP_MS);
-    if (!send({ t: 'log', level: 'error', msg: `${what}: ${text}` }, finish)) {
+    // Wait for the send callback or the cap in every case; only a throwing or missing send ends at once.
+    try {
+        rawSend({ t: 'log', level: 'error', msg: `${what}: ${text}` }, finish);
+    }
+    catch {
         finish();
     }
 }
