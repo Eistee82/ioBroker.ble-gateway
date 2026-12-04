@@ -1,0 +1,352 @@
+// RadioEngine against the fake noble.
+const { expect } = require('chai');
+const { RadioEngine } = require('../../build/lib/radio-engine');
+const protocol = require('../../build/lib/radio-protocol');
+const { FakeNoble } = require('../helpers/fake-noble');
+
+const OWNER = 'h.0';
+const DEV1 = 'aa:bb:cc:dd:ee:01';
+const DEV2 = 'aa:bb:cc:dd:ee:02';
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const never = () => new Promise(() => undefined);
+
+const timers = {
+    setTimeout: (cb, ms) => setTimeout(cb, ms),
+    clearTimeout: t => clearTimeout(t),
+    delay: ms => sleep(ms),
+};
+
+const OPTIONS = {
+    debug: true,
+    adBatchMs: 30,
+    peripheralFreshMs: 30,
+    silenceMs: 60000, // the silence tests shorten it
+    scanTiming: { opTimeoutMs: 50, retryDelaysMs: [20, 20, 20], externalStopDebounceMs: 20 },
+    gattTiming: { settleMs: 0, releaseDelayMs: 0, opTimeoutMs: 50 },
+};
+
+async function waitFor(cond, timeoutMs = 1000, what = 'condition') {
+    const end = Date.now() + timeoutMs;
+    for (;;) {
+        const value = cond();
+        if (value) {
+            return value;
+        }
+        if (Date.now() > end) {
+            throw new Error(`timed out waiting for ${what}`);
+        }
+        await sleep(5);
+    }
+}
+
+describe('radio protocol', () => {
+    it('has the documented constants', () => {
+        expect(protocol.HEARTBEAT_INTERVAL_MS).to.equal(1000);
+        expect(protocol.HEARTBEAT_TIMEOUT_MS).to.equal(10000);
+        expect(protocol.AD_BATCH_MS).to.equal(100);
+        expect(protocol.RESTART_BACKOFF_MS).to.deep.equal([1000, 2000, 5000, 10000, 30000, 60000]);
+        expect(protocol.STABLE_RUN_MS).to.equal(300000);
+        expect(protocol.READY_WAIT_MS).to.equal(15000);
+        expect(protocol.POWER_LOSS_RESTART_MS).to.equal(15000);
+        expect(protocol.UNLOAD_KILL_MS).to.equal(3000);
+        expect(protocol.WORKER_MAX_OLD_SPACE_MB).to.equal(128);
+        expect(protocol.PERIPHERAL_FRESH_MS).to.equal(30000);
+        expect(protocol.SCAN_SILENCE_MS).to.equal(60000);
+    });
+});
+
+describe('RadioEngine', () => {
+    const engines = [];
+    afterEach(async () => {
+        for (const e of engines.splice(0)) {
+            await e.shutdown();
+        }
+    });
+
+    function setup(extra = {}) {
+        const noble = new FakeNoble();
+        const sent = [];
+        const ctx = {
+            noble,
+            sent,
+            // what `send` answers; false = the IPC channel is congested
+            sendResult: () => true,
+            nextId: 1,
+        };
+        const engine = new RadioEngine(
+            noble,
+            msg => {
+                sent.push(msg);
+                return ctx.sendResult(msg);
+            },
+            { timers, ...OPTIONS, ...extra },
+        );
+        engines.push(engine);
+        ctx.engine = engine;
+        // Sends a request the way the supervisor does and waits for its answer.
+        ctx.call = async (method, owner, payload) => {
+            const id = ctx.nextId++;
+            engine.handle({ t: 'req', id, method, owner, payload });
+            return waitFor(() => sent.find(m => m.t === 'res' && m.id === id), 2000, `answer to ${method}`);
+        };
+        ctx.of = type => sent.filter(m => m.t === type);
+        return ctx;
+    }
+
+    it('forwards only advertisements matching the filter union, batched', async () => {
+        const { noble, call, of } = setup();
+        const res = await call('setFilters', OWNER, { filters: [{ macs: [DEV1] }] });
+        expect(res.result).to.deep.equal({ scanning: true });
+        noble.advertise({ address: DEV1 });
+        noble.advertise({ address: DEV2 });
+        noble.advertise({ address: DEV1 });
+        await sleep(80);
+        const bundles = of('ads');
+        expect(bundles).to.have.length(1);
+        expect(bundles[0].ads).to.have.length(2);
+        expect(bundles[0].ads.map(a => a.address)).to.deep.equal([DEV1, DEV1]);
+    });
+
+    it('no filters: no scan and no forwarding', async () => {
+        const { noble, call, of } = setup();
+        const res = await call('setFilters', OWNER, { filters: [] });
+        expect(res.result).to.deep.equal({ scanning: false });
+        expect(noble.startCalls).to.equal(0);
+        noble.advertise({ address: DEV1 });
+        await sleep(80);
+        expect(of('ads')).to.deep.equal([]);
+    });
+
+    it('drops ad batches while the IPC channel is congested', async () => {
+        const ctx = setup();
+        await ctx.call('setFilters', OWNER, { filters: [{}] });
+        // the first bundle is refused by the channel
+        ctx.sendResult = msg => msg.t !== 'ads' || ctx.of('ads').length > 1;
+        ctx.noble.advertise({ address: DEV1, localName: 'one' });
+        await waitFor(() => ctx.of('ads').length === 1, 500, 'first bundle');
+        ctx.noble.advertise({ address: DEV1, localName: 'two' });
+        await sleep(100);
+        expect(ctx.of('ads')).to.have.length(1); // the second bundle was dropped
+        ctx.noble.advertise({ address: DEV2 });
+        await waitFor(() => ctx.of('ads').length === 2, 500, 'third bundle');
+        expect(ctx.of('ads')[1].ads.map(a => a.address)).to.deep.equal([DEV2]);
+        expect(ctx.engine.stats().droppedBatches).to.equal(1);
+    });
+
+    it('gattConnect to a device that never advertises → DEVICE_NOT_SEEN', async () => {
+        const { call, noble } = setup();
+        const res = await call('gattConnect', OWNER, { address: 'aa:bb:cc:dd:ee:09', discoverTimeoutMs: 50 });
+        expect(res.error).to.deep.equal({ error: 'aa:bb:cc:dd:ee:09 not seen within 50 ms', code: 'DEVICE_NOT_SEEN' });
+        // the scan that was started for the search is dropped again
+        await waitFor(() => noble.stopCalls >= 1, 500, 'scan stop');
+    });
+
+    it('connect failure carries hciStatus and RSSI, one attempt', async () => {
+        const { noble, call, of } = setup({ peripheralFreshMs: 2000 });
+        await call('setFilters', OWNER, { filters: [{ macs: [DEV1] }] });
+        const p = noble.advertise({ address: DEV1, rssi: -84 });
+        p.connectAsync = async () => {
+            p.connectCalls++;
+            throw new Error('Connection Failed to be Established (0x3e)');
+        };
+        const res = await call('gattConnect', OWNER, { address: DEV1 });
+        expect(res.error.code).to.equal('LINK_FAILED');
+        expect(res.error.error).to.equal('Connection Failed to be Established (0x3e)');
+        expect(res.error.hciStatus).to.equal(62);
+        expect(res.error.rssi).to.equal(-84);
+        expect(res.error.rssiAgeMs).to.be.at.least(0);
+        expect(p.connectCalls).to.equal(1);
+        expect(of('link').map(m => m.address)).to.deep.equal([DEV1, null]);
+    });
+
+    it('connect reports conns before res and pushes notifications to the owner', async () => {
+        const { noble, call, sent } = setup({ peripheralFreshMs: 2000 });
+        await call('setFilters', OWNER, { filters: [{ macs: [DEV1] }] });
+        const p = noble.advertise({ address: DEV1 });
+        const res = await call('gattConnect', OWNER, { address: DEV1 });
+        expect(res.result.connectionId).to.equal('gatt1');
+        expect(res.result.characteristics).to.deep.equal([
+            { serviceUuid: 'fff0', uuid: 'fff1', properties: p.ch.properties },
+        ]);
+        const connsAt = sent.findIndex(m => m.t === 'conns' && m.list.length === 1);
+        expect(connsAt).to.be.greaterThan(-1);
+        expect(connsAt).to.be.lessThan(sent.indexOf(res));
+        expect(sent[connsAt].list[0]).to.include({ connectionId: 'gatt1', owner: OWNER, address: DEV1 });
+
+        const sub = await call('gattSubscribe', OWNER, { connectionId: 'gatt1', service: 'fff0', characteristic: 'fff1' });
+        expect(sub.error).to.equal(undefined);
+        p.ch.emit('data', Buffer.from('0102', 'hex'), true);
+        expect(sent.filter(m => m.t === 'push')).to.deep.equal([
+            {
+                t: 'push',
+                to: OWNER,
+                command: 'gattNotify',
+                message: { connectionId: 'gatt1', service: 'fff0', characteristic: 'fff1', data: '0102' },
+            },
+        ]);
+    });
+
+    it('diagScan collects devices and keeps the scan for subscribers', async () => {
+        const { noble, call } = setup();
+        await call('setFilters', OWNER, { filters: [{}] });
+        const first = call('diagScan', OWNER, { ms: 50 });
+        // a parallel one is refused at once
+        const second = await call('diagScan', OWNER, { ms: 50 });
+        expect(second.error).to.deep.equal({ error: 'A diagnostic scan is already running', code: 'BUSY' });
+        noble.advertise({ address: DEV1, localName: 'one', rssi: -70 });
+        noble.advertise({ address: DEV2, rssi: -50 });
+        const res = await first;
+        expect(res.result).to.deep.equal([
+            { address: DEV2, localName: '', rssi: -50 },
+            { address: DEV1, localName: 'one', rssi: -70 },
+        ]);
+        expect(noble.stopCalls).to.equal(0);
+    });
+
+    it('diagScan without subscribers stops the scan afterwards', async () => {
+        const { noble, call } = setup();
+        const res = await call('diagScan', OWNER, { ms: 30 });
+        expect(res.result).to.deep.equal([]);
+        expect(noble.startCalls).to.equal(1);
+        expect(noble.stopCalls).to.equal(1);
+    });
+
+    it('silence: first a scan restart, then a fail', async () => {
+        const { noble, call, of } = setup({ silenceMs: 60 });
+        await call('setFilters', OWNER, { filters: [{}] });
+        noble.advertise({ address: DEV1 });
+        await waitFor(() => noble.startCalls === 2, 1000, 'scan restart');
+        expect(of('fail')).to.deep.equal([]);
+        const fail = await waitFor(() => of('fail')[0], 1000, 'fail');
+        expect(fail.reason).to.match(/scan delivers no advertisements for \d+ s/);
+    });
+
+    it('a scan that cannot be started is reported as fail', async () => {
+        const { noble, call, of } = setup();
+        noble.startImpl = () => Promise.reject(new Error('Command Disallowed (0xc)'));
+        const res = await call('setFilters', OWNER, { filters: [{}] });
+        expect(res.error.error).to.equal('Command Disallowed (0xc)');
+        const fail = await waitFor(() => of('fail')[0], 1000, 'fail');
+        expect(fail.reason).to.match(/BLE scan cannot be started: Command Disallowed \(0xc\)/);
+    });
+
+    it('state follows power', async () => {
+        const { noble, of } = setup();
+        expect(of('state').pop()).to.deep.equal({ t: 'state', powerState: 'poweredOn', scanning: false });
+        noble.state = 'poweredOff';
+        noble.emit('stateChange', 'poweredOff');
+        expect(of('state').pop()).to.deep.equal({ t: 'state', powerState: 'poweredOff', scanning: false });
+    });
+
+    it('state reports scanning flips', async () => {
+        const { call, of } = setup();
+        await call('setFilters', OWNER, { filters: [{}] });
+        expect(of('state').pop().scanning).to.equal(true);
+        await call('setFilters', OWNER, { filters: [] });
+        expect(of('state').pop().scanning).to.equal(false);
+    });
+
+    it('unknown method → INVALID_ARGUMENT', async () => {
+        const { call } = setup();
+        const res = await call('frobnicate', OWNER, {});
+        expect(res.error).to.deep.equal({ error: 'Unknown method "frobnicate"', code: 'INVALID_ARGUMENT' });
+    });
+
+    it("dropOwner closes the owner's connections", async () => {
+        const { noble, call } = setup({ peripheralFreshMs: 2000 });
+        await call('setFilters', OWNER, { filters: [{ macs: [DEV1] }] });
+        const p = noble.advertise({ address: DEV1 });
+        await call('gattConnect', OWNER, { address: DEV1 });
+        const res = await call('dropOwner', OWNER, {});
+        expect(res.result).to.deep.equal({ closed: 1 });
+        expect(p.disconnectCalls).to.equal(1);
+    });
+
+    it('shutdown stops the scan and disconnects', async () => {
+        const { engine, noble, call } = setup({ peripheralFreshMs: 2000 });
+        await call('setFilters', OWNER, { filters: [{ macs: [DEV1] }] });
+        const p = noble.advertise({ address: DEV1 });
+        await call('gattConnect', OWNER, { address: DEV1 });
+        await engine.shutdown();
+        expect(p.disconnectCalls).to.equal(1);
+        expect(noble.scanning).to.equal(false);
+        expect(noble.stopCalls).to.be.at.least(1);
+        const late = await engine.request('setFilters', OWNER, { filters: [] }).catch(e => e);
+        expect(late.code).to.equal('RADIO_UNAVAILABLE');
+    });
+
+    it('shutdown does not wait for a scan stop that hangs', async () => {
+        const { engine, noble, call } = setup({ peripheralFreshMs: 2000, shutdownWaitMs: 150 });
+        await call('setFilters', OWNER, { filters: [{ macs: [DEV1] }] });
+        const p = noble.advertise({ address: DEV1 });
+        await call('gattConnect', OWNER, { address: DEV1 });
+        noble.stopImpl = never;
+        const started = Date.now();
+        await engine.shutdown();
+        // the disconnect ran next to the hanging stop, and shutdown came back at its own limit
+        expect(p.disconnectCalls).to.equal(1);
+        expect(Date.now() - started).to.be.below(1000);
+    });
+
+    describe('defence in depth', () => {
+        it('an invalid filter rejects the whole setFilters and keeps the previous filters', async () => {
+            const { noble, call, of } = setup();
+            await call('setFilters', OWNER, { filters: [{ macs: [DEV1] }] });
+            const bad = await call('setFilters', OWNER, {
+                filters: [{ macs: [DEV2] }, { manufacturerId: -1 }],
+            });
+            expect(bad.error.code).to.equal('INVALID_ARGUMENT');
+            expect(bad.error.error).to.equal('filter.manufacturerId must be an integer between 0 and 65535');
+            const notArray = await call('setFilters', OWNER, { filters: 'all' });
+            expect(notArray.error.code).to.equal('INVALID_ARGUMENT');
+            const notObject = await call('setFilters', OWNER, { filters: [{ macs: [DEV2] }, null] });
+            expect(notObject.error.code).to.equal('INVALID_ARGUMENT');
+            const wrongType = await call('setFilters', OWNER, { filters: [{ macs: 'x' }] });
+            expect(wrongType.error.code).to.equal('INVALID_ARGUMENT');
+            // the previous filter is still in force: DEV1 passes, DEV2 does not
+            noble.advertise({ address: DEV1 });
+            noble.advertise({ address: DEV2 });
+            await sleep(80);
+            const forwarded = of('ads').flatMap(m => m.ads.map(a => a.address));
+            expect(forwarded).to.deep.equal([DEV1]);
+            expect(noble.stopCalls).to.equal(0);
+        });
+
+        it('an exception while handling an advertisement does not escape into noble', async () => {
+            const { engine, noble, call, of } = setup();
+            await call('setFilters', OWNER, { filters: [{ serviceUuids: ['fff0'] }] });
+            // a service UUID that is not a string makes the filter throw
+            const badAd = { address: DEV2, serviceUuids: [123] };
+            expect(() => noble.advertise(badAd)).to.not.throw();
+            expect(() => noble.advertise({ address: 'aa:bb:cc:dd:ee:03', serviceUuids: [123] })).to.not.throw();
+            expect(() => noble.advertise({ address: 'aa:bb:cc:dd:ee:04', serviceUuids: [123] })).to.not.throw();
+            expect(engine.stats().adErrors).to.equal(3);
+            // the debug log is throttled: one line for three failures
+            const lines = of('log').filter(m => /Advertisement handling failed/.test(m.msg));
+            expect(lines).to.have.length(1);
+            expect(lines[0].level).to.equal('debug');
+            // later advertisements are still handled
+            noble.advertise({ address: DEV1, serviceUuids: ['fff0'] });
+            await waitFor(() => of('ads').length === 1, 500, 'bundle');
+            expect(of('ads')[0].ads.map(a => a.address)).to.deep.equal([DEV1]);
+        });
+
+        it('a scan that is wanted but not running: restart, then fail even if nothing was heard before', async () => {
+            const { engine, noble, call, of } = setup({ silenceMs: 60 });
+            await call('setFilters', OWNER, { filters: [{}] });
+            // no advertisement ever arrived; now the stack stops the scan and no start works any more
+            let restarts = 0;
+            const restart = engine.scanner.restart.bind(engine.scanner);
+            engine.scanner.restart = () => {
+                restarts++;
+                return restart();
+            };
+            noble.startImpl = never;
+            noble.emit('scanStop');
+            const fail = await waitFor(() => of('fail')[0], 1500, 'fail');
+            expect(fail.reason).to.match(/^scan is wanted but not running for \d+ s$/);
+            expect(restarts).to.equal(1);
+        });
+    });
+});
