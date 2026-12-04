@@ -116,6 +116,23 @@ describe('RadioSupervisor with real processes', function () {
         expect(JSON.parse(line[1])).to.deep.equal(['--max-old-space-size=128']);
     });
 
+    it('drains the stderr of a noisy worker and logs only its first lines', async () => {
+        const sup = setup({ workerPath: path.join(__dirname, '../fixtures/noisy-worker.js') });
+        await sup.start();
+        await waitFor(() => sup.isReady(), 3000, 'ready');
+        track(sup);
+        // a worker that is blocked on a full stderr pipe would not answer
+        expect(await sup.request('gattRead', 'h.0', { connectionId: 'gatt1' })).to.equal('ok');
+        await waitFor(() => logs.filter(l => l[0] === 'warn').length >= 20, 3000, 'the stderr lines');
+        await new Promise(resolve => setTimeout(resolve, 200));
+        const lines = logs.filter(l => l[0] === 'warn' && l[1].startsWith('Radio process stderr: '));
+        expect(lines).to.have.length(20);
+        for (const l of lines) {
+            expect(l[1].length).to.be.at.most('Radio process stderr: '.length + 2000);
+        }
+        expect(sup.status().restarts).to.equal(0);
+    });
+
     it('end to end with the real worker and fake noble', async () => {
         process.env.IOBROKER_BLE_GATEWAY_TEST_NOBLE = FAKE_NOBLE;
         const sup = setup();
