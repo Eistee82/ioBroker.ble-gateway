@@ -67,7 +67,7 @@ const timers = {
     delay: ms => new Promise(resolve => setTimeout(resolve, ms)),
 };
 
-function makeProxy(peripheral) {
+function makeProxy(peripheral, hostExtra = {}, timing = {}) {
     const sent = [];
     const host = {
         log: { info() {}, warn() {}, error() {}, debug() {} },
@@ -77,9 +77,19 @@ function makeProxy(peripheral) {
         resumeScan: async () => {},
         send: (instance, command, message) => sent.push({ instance, command, message }),
         onChange: () => {},
+        ...hostExtra,
     };
-    const proxy = new GattProxy(host, { settleMs: 0, releaseDelayMs: 0, maxHoldMs: 0 });
-    return { proxy, sent };
+    const proxy = new GattProxy(host, { settleMs: 0, releaseDelayMs: 0, maxHoldMs: 0, ...timing });
+    return { proxy, sent, host };
+}
+
+async function rejection(promise) {
+    try {
+        await promise;
+    } catch (e) {
+        return e;
+    }
+    return undefined;
 }
 
 describe('GATT proxy', () => {
@@ -163,6 +173,8 @@ describe('GATT proxy', () => {
                 error = e;
             }
             expect(error?.message).to.equal('ATT error 0x0d (invalid attribute value length) on fff1');
+            expect(error.code).to.equal('ATT_ERROR');
+            expect(error.details.attError).to.equal(0x0d);
             expect(Date.now() - started).to.be.below(1000);
             expect(peripheral.gatt.listenerCount('attError')).to.equal(0);
         });
@@ -257,6 +269,251 @@ describe('GATT proxy', () => {
             }
             expect(error?.message).to.equal('data must be a HEX string');
         });
+    });
+});
+
+describe('GATT proxy error codes', () => {
+    const OTHER = 'other.0';
+    let peripheral;
+    let proxy;
+    let sent;
+
+    function setup(hostExtra = {}, timing = {}) {
+        peripheral = makePeripheral();
+        ({ proxy, sent } = makeProxy(peripheral, hostExtra, timing));
+    }
+
+    afterEach(async () => {
+        await proxy.disconnectAll();
+    });
+
+    it('invalid address → INVALID_ARGUMENT, text unchanged', async () => {
+        setup();
+        const e = await rejection(proxy.connect(OWNER, { address: 'nope' }));
+        expect(e.code).to.equal('INVALID_ARGUMENT');
+        expect(e.message).to.equal('Invalid address "nope"');
+    });
+
+    it('invalid arguments → INVALID_ARGUMENT', async () => {
+        setup();
+        let e = await rejection(proxy.connect(OWNER, { address: ADDRESS, mtu: 'abc' }));
+        expect(e.code).to.equal('INVALID_ARGUMENT');
+        expect(e.message).to.match(/Invalid mtu/);
+        const { connectionId } = await proxy.connect(OWNER, { address: ADDRESS });
+        e = await rejection(proxy.write(OWNER, { connectionId, characteristic: 'fff1', data: 'x' }));
+        expect(e.code).to.equal('INVALID_ARGUMENT');
+        expect(e.message).to.equal('data must be a HEX string');
+        e = await rejection(
+            proxy.writeDescriptor(OWNER, { connectionId, characteristic: 'fff1', descriptor: '2902', data: 'x' }),
+        );
+        expect(e.code).to.equal('INVALID_ARGUMENT');
+        e = await rejection(proxy.readDescriptor(OWNER, { connectionId, characteristic: 'fff1', descriptor: '' }));
+        expect(e.code).to.equal('INVALID_ARGUMENT');
+        expect(e.message).to.equal('descriptor is required');
+        // the link MTU is 247: at most 244 bytes fit into a write without response
+        const big = await rejection(
+            proxy.write(OWNER, { connectionId, characteristic: 'fff1', withoutResponse: true, data: '00'.repeat(300) }),
+        );
+        expect(big.code).to.equal('INVALID_ARGUMENT');
+        expect(big.message).to.match(/do not fit into a write without response/);
+    });
+
+    it('a failed link → LINK_FAILED with hciStatus and last RSSI, one attempt', async () => {
+        setup({ lastRssi: () => ({ rssi: -86, ageMs: 1200 }) });
+        let attempts = 0;
+        peripheral.connectAsync = async () => {
+            attempts++;
+            throw new Error('Connection Failed to be Established (0x3e)');
+        };
+        const e = await rejection(proxy.connect(OWNER, { address: ADDRESS }));
+        expect(e.code).to.equal('LINK_FAILED');
+        expect(e.message).to.equal('Connection Failed to be Established (0x3e)');
+        expect(e.details).to.deep.equal({ hciStatus: 0x3e, rssi: -86, rssiAgeMs: 1200 });
+        expect(attempts).to.equal(1);
+    });
+
+    it('a failed link without a known RSSI has no RSSI details', async () => {
+        setup({ lastRssi: () => undefined });
+        peripheral.connectAsync = async () => {
+            throw new Error('Connection Failed to be Established (0x3e)');
+        };
+        const e = await rejection(proxy.connect(OWNER, { address: ADDRESS }));
+        expect(e.details).to.deep.equal({ hciStatus: 0x3e });
+    });
+
+    it('a device that is not seen → DEVICE_NOT_SEEN with last RSSI', async () => {
+        setup({
+            lastRssi: () => ({ rssi: -90, ageMs: 40000 }),
+            findPeripheral: async () => {
+                throw new Error(`${ADDRESS} not seen within 100 ms`);
+            },
+        });
+        const e = await rejection(proxy.connect(OWNER, { address: ADDRESS }));
+        expect(e.code).to.equal('DEVICE_NOT_SEEN');
+        expect(e.message).to.equal(`${ADDRESS} not seen within 100 ms`);
+        expect(e.details).to.deep.equal({ rssi: -90, rssiAgeMs: 40000 });
+    });
+
+    it('connect timeout → TIMEOUT and cancelConnect', async () => {
+        setup({ lastRssi: () => ({ rssi: -70, ageMs: 10 }) });
+        let cancelled = 0;
+        peripheral.connectAsync = () => new Promise(() => {});
+        peripheral.cancelConnect = () => {
+            cancelled++;
+        };
+        const e = await rejection(proxy.connect(OWNER, { address: ADDRESS, connectTimeoutMs: 50 }));
+        expect(e.code).to.equal('TIMEOUT');
+        expect(e.message).to.equal(`Connect timeout for ${ADDRESS}`);
+        expect(e.details).to.deep.equal({ rssi: -70, rssiAgeMs: 10 });
+        expect(cancelled).to.equal(1);
+    });
+
+    it('parallel connect to the same device → BUSY', async () => {
+        setup();
+        peripheral.connectAsync = () => new Promise(resolve => setTimeout(resolve, 50));
+        const first = proxy.connect(OWNER, { address: ADDRESS });
+        const e = await rejection(proxy.connect(OWNER, { address: ADDRESS }));
+        expect(e.code).to.equal('BUSY');
+        expect(e.message).to.equal(`A connect to ${ADDRESS} is already in progress`);
+        await first;
+    });
+
+    it('device connected by another owner → BUSY', async () => {
+        setup();
+        await proxy.connect(OWNER, { address: ADDRESS });
+        const e = await rejection(proxy.connect(OTHER, { address: ADDRESS }));
+        expect(e.code).to.equal('BUSY');
+        expect(e.message).to.equal(`${ADDRESS} is already connected by ${OWNER}`);
+    });
+
+    it('unknown connection → NOT_FOUND; foreign connection → BUSY; unknown characteristic → NOT_FOUND', async () => {
+        setup();
+        const { connectionId } = await proxy.connect(OWNER, { address: ADDRESS });
+        let e = await rejection(proxy.read(OWNER, { connectionId: 'gatt99', characteristic: 'fff1' }));
+        expect(e.code).to.equal('NOT_FOUND');
+        expect(e.message).to.equal('Unknown or closed connection "gatt99"');
+        e = await rejection(proxy.read(OTHER, { connectionId, characteristic: 'fff1' }));
+        expect(e.code).to.equal('BUSY');
+        expect(e.message).to.equal(`Connection ${connectionId} belongs to ${OWNER}`);
+        e = await rejection(proxy.read(OWNER, { connectionId, characteristic: 'abcd' }));
+        expect(e.code).to.equal('NOT_FOUND');
+        expect(e.message).to.equal(`Characteristic abcd not found on ${ADDRESS}`);
+        e = await rejection(proxy.readDescriptor(OWNER, { connectionId, characteristic: 'fff1', descriptor: '2904' }));
+        expect(e.code).to.equal('NOT_FOUND');
+        e = await rejection(proxy.disconnect(OTHER, connectionId));
+        expect(e.code).to.equal('BUSY');
+    });
+
+    it('an ATT operation timeout closes the link and reports it once', async () => {
+        setup({}, { opTimeoutMs: 50 });
+        let disconnects = 0;
+        peripheral.disconnectAsync = async () => {
+            disconnects++;
+            peripheral.state = 'disconnected';
+        };
+        const { connectionId } = await proxy.connect(OWNER, { address: ADDRESS });
+        expect(connectionId).to.equal('gatt1');
+        peripheral.ch.readAsync = () => new Promise(() => {});
+        const base = { connectionId, service: 'fff0', characteristic: 'fff1' };
+        // a second operation queued behind the stuck one
+        const stuck = proxy.read(OWNER, base);
+        const queued = proxy.read(OWNER, base);
+        const e = await rejection(stuck);
+        expect(e.code).to.equal('TIMEOUT');
+        expect(e.message).to.equal('Read timeout on fff0/fff1');
+        const q = await rejection(queued);
+        expect(q.code).to.equal('NOT_FOUND');
+        expect(q.message).to.equal(`Connection ${connectionId} was closed`);
+        expect(sent.filter(s => s.command === 'gattDisconnected')).to.have.length(1);
+        expect(sent.find(s => s.command === 'gattDisconnected')).to.deep.equal({
+            instance: OWNER,
+            command: 'gattDisconnected',
+            message: { connectionId: 'gatt1', address: ADDRESS, reason: 'ATT timeout' },
+        });
+        expect(disconnects).to.equal(1);
+        expect(proxy.list()).to.deep.equal([]);
+        peripheral.emit('disconnect', 0x13);
+        expect(sent.filter(s => s.command === 'gattDisconnected')).to.have.length(1);
+        const next = await rejection(proxy.read(OWNER, base));
+        expect(next.code).to.equal('NOT_FOUND');
+    });
+
+    it('a write or subscribe timeout closes the link as well', async () => {
+        setup({}, { opTimeoutMs: 50 });
+        const { connectionId } = await proxy.connect(OWNER, { address: ADDRESS });
+        peripheral.ch.subscribeAsync = () => new Promise(() => {});
+        const e = await rejection(proxy.subscribe(OWNER, { connectionId, characteristic: 'fff1' }));
+        expect(e.code).to.equal('TIMEOUT');
+        expect(e.message).to.equal('Subscribe timeout on fff1');
+        expect(proxy.list()).to.deep.equal([]);
+        expect(sent.map(s => s.message.reason)).to.deep.equal(['ATT timeout']);
+    });
+
+    it('ATT error → ATT_ERROR with attError and the link stays open', async () => {
+        setup();
+        const { connectionId } = await proxy.connect(OWNER, { address: ADDRESS });
+        peripheral.ch.writeResult = () => {
+            setImmediate(() => peripheral.gatt.emit('attError', ADDRESS, { requestOpcode: 0x12, handle: 0x10, code: 0x03 }));
+            return new Promise(() => {});
+        };
+        const e = await rejection(proxy.write(OWNER, { connectionId, characteristic: 'fff1', data: '01' }));
+        expect(e.code).to.equal('ATT_ERROR');
+        expect(e.details).to.deep.equal({ attError: 0x03 });
+        expect(proxy.list()).to.have.length(1);
+        expect(sent).to.deep.equal([]);
+    });
+
+    it('onConnectAttempt brackets the link setup', async () => {
+        const calls = [];
+        setup({ onConnectAttempt: address => calls.push(address) });
+        await proxy.connect(OWNER, { address: ADDRESS });
+        expect(calls).to.deep.equal([ADDRESS, null]);
+        await proxy.disconnectAll();
+        peripheral.connectAsync = async () => {
+            throw new Error('Connection Failed to be Established (0x3e)');
+        };
+        await rejection(proxy.connect(OWNER, { address: ADDRESS }));
+        expect(calls).to.deep.equal([ADDRESS, null, ADDRESS, null]);
+    });
+
+    it('a connect that completes after its owner was dropped is closed again', async () => {
+        setup();
+        let disconnects = 0;
+        peripheral.connectAsync = () =>
+            new Promise(resolve =>
+                setTimeout(() => {
+                    peripheral.state = 'connected';
+                    resolve();
+                }, 50),
+            );
+        peripheral.disconnectAsync = async () => {
+            disconnects++;
+            peripheral.state = 'disconnected';
+        };
+        const pending = proxy.connect(OWNER, { address: ADDRESS });
+        await timers.delay(10);
+        await proxy.dropOwner(OWNER);
+        const e = await rejection(pending);
+        expect(e.code).to.equal('NOT_FOUND');
+        expect(e.message).to.match(/^Connection gatt\d+ was closed$/);
+        expect(disconnects).to.equal(1);
+        expect(proxy.list()).to.deep.equal([]);
+        expect(sent.filter(s => s.command === 'gattDisconnected')).to.deep.equal([]);
+    });
+
+    it('dropOwner does not affect a connect of another owner', async () => {
+        setup();
+        peripheral.connectAsync = () =>
+            new Promise(resolve =>
+                setTimeout(() => {
+                    peripheral.state = 'connected';
+                    resolve();
+                }, 30),
+            );
+        const pending = proxy.connect(OWNER, { address: ADDRESS });
+        await proxy.dropOwner(OTHER);
+        const r = await pending;
+        expect(r.connectionId).to.equal('gatt1');
     });
 });
 

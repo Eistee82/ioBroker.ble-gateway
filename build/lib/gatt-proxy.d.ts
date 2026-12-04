@@ -20,6 +20,13 @@ export interface GattProxyHost {
     send(instance: string, command: string, message: unknown): void;
     /** The set of connections changed (for info states). */
     onChange(): void;
+    /** Last RSSI seen for a device and its age, if known (added to connect failures). */
+    lastRssi?(address: string): {
+        rssi: number;
+        ageMs: number;
+    } | undefined;
+    /** A link setup to a device starts (address) or is over (null). */
+    onConnectAttempt?(address: string | null): void;
 }
 /** Timing of the scan pause around GATT work (see the header). */
 export interface GattScanPauseTiming {
@@ -30,6 +37,11 @@ export interface GattScanPauseTiming {
     /** Resume the scan after this long even while connections are open. */
     maxHoldMs: number;
 }
+/** All timing of the proxy. */
+export interface GattTiming extends GattScanPauseTiming {
+    /** Timeout of one GATT operation; the link is closed when it expires. */
+    opTimeoutMs: number;
+}
 export declare class GattProxy {
     private readonly host;
     private readonly connections;
@@ -37,16 +49,19 @@ export declare class GattProxy {
     private readonly connecting;
     private counter;
     private readonly timing;
+    private readonly ownerEpoch;
     private holding;
     private holdSince;
     private releaseTimer;
-    constructor(host: GattProxyHost, timing?: Partial<GattScanPauseTiming>);
+    constructor(host: GattProxyHost, timing?: Partial<GattTiming>);
     /** True while the proxy keeps the scan paused. */
     isHoldingScan(): boolean;
     get size(): number;
     hasOwner(owner: string): boolean;
     list(): GattConnectionInfo[];
     connect(owner: string, payload: GattConnectPayload): Promise<GattConnectResult>;
+    private withRssi;
+    private connectChecked;
     private doConnect;
     subscribe(owner: string, p: GattSubscribePayload): Promise<void>;
     unsubscribe(owner: string, p: GattCharPayload): Promise<void>;
@@ -71,6 +86,8 @@ export declare class GattProxy {
     private withAttErrors;
     private op;
     private handleLinkLoss;
+    private teardownAfterTimeout;
+    private dropLink;
     private close;
     private cleanup;
 }

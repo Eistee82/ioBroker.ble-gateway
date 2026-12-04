@@ -15,6 +15,7 @@
 
 import type { AdapterTimers } from './timers';
 import { normalizeUuid } from './uuid';
+import { GatewayError, toGatewayError } from './errors';
 import { ATT_DEFAULT_MTU, ATT_MAX_MTU, attErrorText, getHciGatt, type AttErrorInfo } from './noble-hci-patch';
 import type {
     GattCharacteristicInfo,
@@ -49,6 +50,10 @@ export interface GattProxyHost {
     send(instance: string, command: string, message: unknown): void;
     /** The set of connections changed (for info states). */
     onChange(): void;
+    /** Last RSSI seen for a device and its age, if known (added to connect failures). */
+    lastRssi?(address: string): { rssi: number; ageMs: number } | undefined;
+    /** A link setup to a device starts (address) or is over (null). */
+    onConnectAttempt?(address: string | null): void;
 }
 
 interface Conn {
@@ -77,7 +82,6 @@ interface Conn {
 const DEFAULT_DISCOVER_TIMEOUT_MS = 15000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 15000;
 const SERVICES_TIMEOUT_MS = 10000;
-const OP_TIMEOUT_MS = 5000;
 const DISCONNECT_TIMEOUT_MS = 5000;
 const ATT_OP_EXECUTE_WRITE_REQ = 0x18;
 
@@ -91,7 +95,16 @@ export interface GattScanPauseTiming {
     maxHoldMs: number;
 }
 
-const DEFAULT_SCAN_PAUSE: GattScanPauseTiming = { settleMs: 300, releaseDelayMs: 1500, maxHoldMs: 15000 };
+/** All timing of the proxy. */
+export interface GattTiming extends GattScanPauseTiming {
+    /** Timeout of one GATT operation; the link is closed when it expires. */
+    opTimeoutMs: number;
+}
+
+const DEFAULT_TIMING: GattTiming = { settleMs: 300, releaseDelayMs: 1500, maxHoldMs: 15000, opTimeoutMs: 5000 };
+
+// Connect failures that carry the last known RSSI of the device.
+const RSSI_CODES: readonly string[] = ['LINK_FAILED', 'TIMEOUT', 'DEVICE_NOT_SEEN'];
 
 function clampMs(value: unknown, def: number, max: number): number {
     const n = parseInt(value as string, 10);
@@ -105,7 +118,7 @@ function requestedMtu(value: unknown): number | undefined {
     }
     const n = typeof value === 'number' ? Math.floor(value) : typeof value === 'string' ? parseInt(value, 10) : NaN;
     if (!Number.isFinite(n)) {
-        throw new Error(`Invalid mtu ${JSON.stringify(value)}`);
+        throw new GatewayError('INVALID_ARGUMENT', `Invalid mtu ${JSON.stringify(value)}`);
     }
     return Math.min(Math.max(n, ATT_DEFAULT_MTU), ATT_MAX_MTU);
 }
@@ -134,15 +147,17 @@ export class GattProxy {
     // Addresses with a connect in flight, so two connects to one device cannot race.
     private readonly connecting = new Set<string>();
     private counter = 0;
-    private readonly timing: GattScanPauseTiming;
+    private readonly timing: GattTiming;
+    // Raised by dropOwner(): a connect that started before it must not survive it.
+    private readonly ownerEpoch = new Map<string, number>();
     // Scan pause for the current GATT session.
     private holding = false;
     private holdSince = 0;
     private releaseTimer: ioBroker.Timeout | undefined;
 
-    public constructor(host: GattProxyHost, timing: Partial<GattScanPauseTiming> = {}) {
+    public constructor(host: GattProxyHost, timing: Partial<GattTiming> = {}) {
         this.host = host;
-        this.timing = { ...DEFAULT_SCAN_PAUSE, ...timing };
+        this.timing = { ...DEFAULT_TIMING, ...timing };
     }
 
     /** True while the proxy keeps the scan paused. */
@@ -177,14 +192,46 @@ export class GattProxy {
             .trim()
             .toLowerCase();
         if (!/^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$/.test(address)) {
-            throw new Error(`Invalid address "${String(payload?.address)}"`);
+            throw new GatewayError('INVALID_ARGUMENT', `Invalid address "${String(payload?.address)}"`);
         }
         const discoverMs = clampMs(payload.discoverTimeoutMs, DEFAULT_DISCOVER_TIMEOUT_MS, 60000);
         const connectMs = clampMs(payload.connectTimeoutMs, DEFAULT_CONNECT_TIMEOUT_MS, 60000);
         const mtu = requestedMtu(payload.mtu);
 
+        try {
+            return await this.connectChecked(owner, address, discoverMs, connectMs, mtu);
+        } catch (e) {
+            throw this.withRssi(address, toGatewayError(e));
+        }
+    }
+
+    // The last known RSSI of the device goes into connect failures that may be caused by weak signal.
+    private withRssi(address: string, err: GatewayError): GatewayError {
+        if (!RSSI_CODES.includes(err.code) || err.details.rssi !== undefined) {
+            return err;
+        }
+        let known: { rssi: number; ageMs: number } | undefined;
+        try {
+            known = this.host.lastRssi?.(address);
+        } catch {
+            // ignore
+        }
+        if (!known) {
+            return err;
+        }
+        return new GatewayError(err.code, err.message, { ...err.details, rssi: known.rssi, rssiAgeMs: known.ageMs });
+    }
+
+    private async connectChecked(
+        owner: string,
+        address: string,
+        discoverMs: number,
+        connectMs: number,
+        mtu: number | undefined,
+    ): Promise<GattConnectResult> {
+        const epoch = this.ownerEpoch.get(owner) ?? 0;
         if (this.connecting.has(address)) {
-            throw new Error(`A connect to ${address} is already in progress`);
+            throw new GatewayError('BUSY', `A connect to ${address} is already in progress`);
         }
         this.connecting.add(address);
         try {
@@ -193,7 +240,7 @@ export class GattProxy {
                     continue;
                 }
                 if (c.owner !== owner) {
-                    throw new Error(`${address} is already connected by ${c.owner}`);
+                    throw new GatewayError('BUSY', `${address} is already connected by ${c.owner}`);
                 }
                 // Same owner, stale connection (e.g. a lost disconnect) — replace it.
                 this.host.log.debug(`gatt: ${owner} reconnects ${address}, closing ${c.id} first`);
@@ -213,13 +260,21 @@ export class GattProxy {
             if (!quick) {
                 this.releaseScanNow();
             }
-            const peripheral = await found;
+            let peripheral: any;
+            try {
+                peripheral = await found;
+            } catch (e) {
+                // main.ts rejects with a plain Error when the device was not seen in time
+                throw e instanceof Error && !(e instanceof GatewayError) && /not seen within \d+ ms$/.test(e.message)
+                    ? new GatewayError('DEVICE_NOT_SEEN', e.message)
+                    : e;
+            }
 
             // One connect at a time, with the scan paused (see the header).
             const run = async (): Promise<GattConnectResult> => {
                 await this.holdScan();
                 try {
-                    return await this.doConnect(owner, address, peripheral, connectMs, mtu);
+                    return await this.doConnect(owner, address, peripheral, connectMs, mtu, epoch);
                 } finally {
                     this.releaseScanSoon();
                 }
@@ -238,6 +293,7 @@ export class GattProxy {
         peripheral: any,
         connectMs: number,
         mtu: number | undefined,
+        epoch: number,
     ): Promise<GattConnectResult> {
         if (peripheral.state === 'connected') {
             // No connection of ours uses this address (connect() checked that),
@@ -249,13 +305,29 @@ export class GattProxy {
             this.host.log.debug(`gatt: ${owner} takes over the open link to ${address}`);
         } else {
             this.host.log.debug(`gatt: ${owner} connecting ${address}${mtu ? ` (MTU ${mtu})` : ''}...`);
-            await this.withTimeout(
-                // noble requests the MTU right after the link is up (default 256)
-                Promise.resolve(peripheral.connectAsync(mtu ? { mtu } : undefined)),
-                connectMs,
-                `Connect timeout for ${address}`,
-                () => peripheral.cancelConnect?.(),
-            );
+            // Exactly one attempt per request; the caller decides about repeating it.
+            this.host.onConnectAttempt?.(address);
+            try {
+                await this.withTimeout(
+                    // noble requests the MTU right after the link is up (default 256)
+                    Promise.resolve(peripheral.connectAsync(mtu ? { mtu } : undefined)),
+                    connectMs,
+                    `Connect timeout for ${address}`,
+                    () => peripheral.cancelConnect?.(),
+                );
+            } catch (e) {
+                throw toGatewayError(e);
+            } finally {
+                this.host.onConnectAttempt?.(null);
+            }
+        }
+
+        // The owner died while the link was being set up: nothing may stay assigned to it.
+        // connects run one at a time, so this is the id the connection gets
+        const id = `gatt${this.counter + 1}`;
+        if ((this.ownerEpoch.get(owner) ?? 0) !== epoch) {
+            await this.dropLink(peripheral, address);
+            throw new GatewayError('NOT_FOUND', `Connection ${id} was closed`);
         }
 
         let discovered: { characteristics?: any[] };
@@ -266,15 +338,15 @@ export class GattProxy {
                 `Service discovery timeout for ${address}`,
             );
         } catch (e) {
-            await this.withTimeout(
-                Promise.resolve(peripheral.disconnectAsync()),
-                DISCONNECT_TIMEOUT_MS,
-                'disconnect timeout',
-            ).catch(() => undefined);
+            await this.dropLink(peripheral, address);
             throw e;
         }
+        if ((this.ownerEpoch.get(owner) ?? 0) !== epoch) {
+            await this.dropLink(peripheral, address);
+            throw new GatewayError('NOT_FOUND', `Connection ${id} was closed`);
+        }
 
-        const id = `gatt${++this.counter}`;
+        this.counter++;
         const characteristics: GattCharacteristicInfo[] = [];
         const chars = new Map<string, any>();
         for (const ch of discovered?.characteristics || []) {
@@ -329,7 +401,11 @@ export class GattProxy {
             conn.passive.delete(key);
             this.addNotifyListener(conn, ch, key);
             // Writes the CCCD; without one the device answers with an error.
-            await this.withTimeout(Promise.resolve(ch.subscribeAsync()), OP_TIMEOUT_MS, `Subscribe timeout on ${key}`);
+            await this.withTimeout(
+                Promise.resolve(ch.subscribeAsync()),
+                this.timing.opTimeoutMs,
+                `Subscribe timeout on ${key}`,
+            );
         });
     }
 
@@ -345,7 +421,7 @@ export class GattProxy {
             }
             await this.withTimeout(
                 Promise.resolve(ch.unsubscribeAsync()),
-                OP_TIMEOUT_MS,
+                this.timing.opTimeoutMs,
                 `Unsubscribe timeout on ${key}`,
             );
         });
@@ -354,17 +430,18 @@ export class GattProxy {
     public write(owner: string, p: GattWritePayload): Promise<void> {
         const hex = String(p?.data ?? '');
         if (!/^(?:[0-9a-fA-F]{2})*$/.test(hex)) {
-            return Promise.reject(new Error('data must be a HEX string'));
+            return Promise.reject(new GatewayError('INVALID_ARGUMENT', 'data must be a HEX string'));
         }
         const data = Buffer.from(hex, 'hex');
         return this.op(owner, p, async (conn, ch, key) => {
             const max = conn.mtu - 3;
-            let timeoutMs = OP_TIMEOUT_MS;
+            let timeoutMs = this.timing.opTimeoutMs;
             if (data.length > max) {
                 if (p.withoutResponse) {
                     // noble would send it as one oversized packet, which the
                     // controller or the device drops or truncates.
-                    throw new Error(
+                    throw new GatewayError(
+                        'INVALID_ARGUMENT',
                         `${data.length} bytes do not fit into a write without response on ${key} (MTU ${conn.mtu}: max. ${max} bytes)`,
                     );
                 }
@@ -383,7 +460,7 @@ export class GattProxy {
         return this.op(owner, p, async (_conn, ch, key) => {
             const data: Buffer = await this.withTimeout(
                 Promise.resolve(ch.readAsync()),
-                OP_TIMEOUT_MS,
+                this.timing.opTimeoutMs,
                 `Read timeout on ${key}`,
             );
             return Buffer.isBuffer(data) ? data.toString('hex') : '';
@@ -400,7 +477,7 @@ export class GattProxy {
             const d = await this.findDescriptor(conn, ch, key, p.descriptor);
             const data: Buffer = await this.withTimeout(
                 Promise.resolve(d.readValueAsync()),
-                OP_TIMEOUT_MS,
+                this.timing.opTimeoutMs,
                 `Read timeout on descriptor ${normalizeUuid(p.descriptor)} of ${key}`,
             );
             return Buffer.isBuffer(data) ? data.toString('hex') : '';
@@ -410,13 +487,13 @@ export class GattProxy {
     public writeDescriptor(owner: string, p: GattDescriptorWritePayload): Promise<void> {
         const hex = String(p?.data ?? '');
         if (!/^(?:[0-9a-fA-F]{2})*$/.test(hex)) {
-            return Promise.reject(new Error('data must be a HEX string'));
+            return Promise.reject(new GatewayError('INVALID_ARGUMENT', 'data must be a HEX string'));
         }
         return this.op(owner, p, async (conn, ch, key) => {
             const d = await this.findDescriptor(conn, ch, key, p.descriptor);
             await this.withTimeout(
                 Promise.resolve(d.writeValueAsync(Buffer.from(hex, 'hex'))),
-                OP_TIMEOUT_MS,
+                this.timing.opTimeoutMs,
                 `Write timeout on descriptor ${normalizeUuid(p.descriptor)} of ${key}`,
             );
         });
@@ -429,6 +506,8 @@ export class GattProxy {
 
     /** Close every connection of an instance (it died or unsubscribed everything). */
     public async dropOwner(owner: string): Promise<number> {
+        // connects of this owner that are still in flight close their link once it is up
+        this.ownerEpoch.set(owner, (this.ownerEpoch.get(owner) ?? 0) + 1);
         const mine = [...this.connections.values()].filter(c => c.owner === owner);
         for (const c of mine) {
             await this.close(c, true);
@@ -452,7 +531,7 @@ export class GattProxy {
                 } catch {
                     // ignore
                 }
-                reject(new Error(msg));
+                reject(new GatewayError('TIMEOUT', msg));
             }, ms);
             p.then(
                 v => {
@@ -518,10 +597,10 @@ export class GattProxy {
     private getConn(owner: string, connectionId: string): Conn {
         const conn = this.connections.get(String(connectionId || ''));
         if (!conn || conn.closed) {
-            throw new Error(`Unknown or closed connection "${String(connectionId)}"`);
+            throw new GatewayError('NOT_FOUND', `Unknown or closed connection "${String(connectionId)}"`);
         }
         if (conn.owner !== owner) {
-            throw new Error(`Connection ${conn.id} belongs to ${conn.owner}`);
+            throw new GatewayError('BUSY', `Connection ${conn.id} belongs to ${conn.owner}`);
         }
         return conn;
     }
@@ -553,7 +632,7 @@ export class GattProxy {
         if (!map) {
             const list: any[] = await this.withTimeout(
                 Promise.resolve(ch.discoverDescriptorsAsync()),
-                OP_TIMEOUT_MS,
+                this.timing.opTimeoutMs,
                 `Descriptor discovery timeout on ${key}`,
             );
             map = new Map();
@@ -568,11 +647,11 @@ export class GattProxy {
     private async findDescriptor(conn: Conn, ch: any, key: string, descriptor: string): Promise<any> {
         const uuid = normalizeUuid(String(descriptor || ''));
         if (!uuid) {
-            throw new Error('descriptor is required');
+            throw new GatewayError('INVALID_ARGUMENT', 'descriptor is required');
         }
         const d = (await this.discoverDescriptors(conn, ch, key)).get(uuid);
         if (!d) {
-            throw new Error(`Descriptor ${uuid} not found on ${key} of ${conn.address}`);
+            throw new GatewayError('NOT_FOUND', `Descriptor ${uuid} not found on ${key} of ${conn.address}`);
         }
         return d;
     }
@@ -598,7 +677,7 @@ export class GattProxy {
                 }
                 settled = true;
                 gatt.removeListener('attError', onAttError);
-                reject(new Error(`${attErrorText(info.code)} on ${key}`));
+                reject(new GatewayError('ATT_ERROR', `${attErrorText(info.code)} on ${key}`, { attError: info.code }));
             };
             gatt.on('attError', onAttError);
             fn().then(
@@ -631,13 +710,19 @@ export class GattProxy {
         const key = p.service ? `${normalizeUuid(p.service)}/${uuid}` : uuid;
         const ch = conn.chars.get(key);
         if (!ch) {
-            return Promise.reject(new Error(`Characteristic ${key} not found on ${conn.address}`));
+            return Promise.reject(new GatewayError('NOT_FOUND', `Characteristic ${key} not found on ${conn.address}`));
         }
         const run = (): Promise<T> => {
             if (conn.closed) {
-                return Promise.reject(new Error(`Connection ${conn.id} was closed`));
+                return Promise.reject(new GatewayError('NOT_FOUND', `Connection ${conn.id} was closed`));
             }
-            return this.withAttErrors(conn, ch, key, () => fn(conn, ch, key));
+            return this.withAttErrors(conn, ch, key, () => fn(conn, ch, key)).catch((e: unknown) => {
+                if (e instanceof GatewayError && e.code === 'TIMEOUT') {
+                    // After a timeout nothing may be sent on this ATT link any more.
+                    this.teardownAfterTimeout(conn);
+                }
+                throw e;
+            });
         };
         const result = conn.ops.then(run, run);
         conn.ops = result.catch(() => undefined);
@@ -661,17 +746,37 @@ export class GattProxy {
         });
     }
 
+    // An operation timed out: drop the connection, tell the owner once, trigger the link disconnect.
+    private teardownAfterTimeout(conn: Conn): void {
+        if (conn.closed) {
+            return;
+        }
+        this.cleanup(conn);
+        this.host.log.debug(`gatt: ${conn.address} (${conn.id}) closed after an ATT timeout`);
+        this.host.send(conn.owner, 'gattDisconnected', {
+            connectionId: conn.id,
+            address: conn.address,
+            reason: 'ATT timeout',
+        });
+        void this.dropLink(conn.peripheral, conn.address).then(() => this.releaseScanSoon());
+    }
+
+    // Disconnect a link, bounded by a timeout; never throws.
+    private async dropLink(peripheral: any, address: string): Promise<void> {
+        await this.withTimeout(
+            Promise.resolve(peripheral.disconnectAsync()),
+            DISCONNECT_TIMEOUT_MS,
+            `Disconnect timeout for ${address}`,
+        ).catch(e => this.host.log.debug(`gatt: ${(e as Error).message}`));
+    }
+
     private async close(conn: Conn, disconnectLink: boolean): Promise<void> {
         if (conn.closed) {
             return;
         }
         this.cleanup(conn);
         if (disconnectLink) {
-            await this.withTimeout(
-                Promise.resolve(conn.peripheral.disconnectAsync()),
-                DISCONNECT_TIMEOUT_MS,
-                `Disconnect timeout for ${conn.address}`,
-            ).catch(e => this.host.log.debug(`gatt: ${(e as Error).message}`));
+            await this.dropLink(conn.peripheral, conn.address);
         }
         this.host.log.debug(`gatt: ${conn.owner} closed ${conn.address} (${conn.id})`);
         this.releaseScanSoon();
