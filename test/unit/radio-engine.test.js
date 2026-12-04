@@ -344,6 +344,16 @@ describe('RadioEngine', () => {
             expect(of('ads')[0].ads.map(a => a.address)).to.deep.equal([DEV1]);
         });
 
+        it('the silence watchdog stays quiet while the controller is not powered on', async () => {
+            const { engine, noble, call, of } = setup({ silenceMs: 60 });
+            await call('setFilters', OWNER, { filters: [{}] });
+            noble.state = 'poweredOff';
+            noble.emit('stateChange', 'poweredOff');
+            await sleep(400);
+            expect(of('fail')).to.deep.equal([]);
+            expect(engine.stats().scanRestarts).to.equal(0);
+        });
+
         it('a scan that is wanted but not running: restart, then fail even if nothing was heard before', async () => {
             const { engine, noble, call, of } = setup({ silenceMs: 60 });
             await call('setFilters', OWNER, { filters: [{}] });

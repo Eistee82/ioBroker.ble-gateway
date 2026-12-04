@@ -569,7 +569,13 @@ export class RadioEngine {
     // The controller can refuse "scan enable" while noble believes it scans, or
     // the stack keeps stopping a scan that is wanted: then nothing arrives for
     // any subscriber. Restart the scan first; if that did not help, report it.
+    // Only while the controller is powered on: losing it is the supervisor's
+    // business (powerLossMs), not a silent scan.
     private checkSilence(): void {
+        if (!this.scanner.isPoweredOn()) {
+            this.downRestarted = false;
+            return;
+        }
         const silent = this.scanner.silentMs();
         if (silent < this.silenceMs) {
             this.downRestarted = false;
