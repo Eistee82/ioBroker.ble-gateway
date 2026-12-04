@@ -170,17 +170,56 @@ describe('BleScanner', () => {
     });
 
     it('repeated external stops restart once, after the last one', async () => {
+        const { noble, scanner } = make({ timing: { ...TIMING, externalStopDebounceMs: 200 } });
+        await scanner.start(noop);
+        noble.emit('scanStop'); // 0 ms
+        await sleep(100);
+        noble.emit('scanStop'); // 100 ms
+        await sleep(80);
+        noble.emit('scanStop'); // 180 ms
+        await sleep(150); // 330 ms: past the first debounce (200), before the last one (380)
+        expect(noble.startCalls).to.equal(1);
+        await sleep(270); // 600 ms
+        expect(noble.startCalls).to.equal(2);
+    });
+
+    it('silentMs counts a wanted scan that the stack keeps stopping', async () => {
         const { noble, scanner } = make();
         await scanner.start(noop);
+        for (let i = 0; i < 8; i++) {
+            noble.emit('scanStop'); // every 40 ms, debounce 80 ms: never restarted
+            await sleep(40);
+        }
+        expect(scanner.isScanning()).to.equal(false);
+        expect(scanner.silentMs()).to.be.at.least(250);
+    });
+
+    it('silentMs counts a scan that cannot be started', async () => {
+        const { noble, scanner } = make();
+        noble.startImpl = () => Promise.reject(new Error('refused'));
+        await rejection(scanner.start(noop));
+        await sleep(300); // all retries (20 + 40 + 60 ms) have failed
+        const first = scanner.silentMs();
+        expect(first).to.be.greaterThan(0);
+        await sleep(50);
+        expect(scanner.silentMs()).to.be.greaterThan(first);
+    });
+
+    it('silentMs is 0 while stopped or suspended', async () => {
+        const { noble, scanner } = make();
+        expect(scanner.silentMs()).to.equal(0);
+        await scanner.start(noop);
         noble.emit('scanStop');
-        await sleep(40);
+        await sleep(20);
+        expect(scanner.silentMs()).to.be.greaterThan(0);
+        await scanner.suspend();
+        await sleep(20);
+        expect(scanner.silentMs()).to.equal(0);
+        await scanner.resume();
+        await scanner.stop();
         noble.emit('scanStop');
-        await sleep(30);
-        noble.emit('scanStop');
-        await sleep(40); // about 110 ms after the first stop (past its own debounce), 40 after the last
-        expect(noble.startCalls).to.equal(1);
-        await sleep(200);
-        expect(noble.startCalls).to.equal(2);
+        await sleep(20);
+        expect(scanner.silentMs()).to.equal(0);
     });
 
     it('no restart while suspended', async () => {

@@ -58,6 +58,7 @@ export declare class BleScanner {
     private onDiscover;
     private scanStartedAt;
     private lastAdvAt;
+    private downSince;
     constructor(noble: any, log: MinimalLogger, timers: AdapterTimers, options?: ScannerOptions);
     getPowerState(): string;
     isPoweredOn(): boolean;
@@ -65,11 +66,15 @@ export declare class BleScanner {
     waitPoweredOn(timeoutMs?: number): Promise<void>;
     isSuspended(): boolean;
     /**
-     * How long the running scan has delivered no advertisement at all, in ms
-     * (0 while not scanning). A controller can refuse "scan enable" while noble
-     * still believes it scans — then nothing arrives and only a restart helps.
+     * How long the scan has been silent, in ms, for the watchdog. While
+     * scanning: the time since the last advertisement (or the scan start). A
+     * controller can refuse "scan enable" while noble still believes it scans —
+     * then nothing arrives and only a restart helps. While the scan is wanted
+     * and not suspended but not running (the stack keeps stopping it, or it
+     * cannot be started): the time it has been down. Otherwise 0.
      */
     silentMs(): number;
+    private markDown;
     /** Stop and start the running scan again (no-op if it is not running). */
     restart(): Promise<void>;
     /**
