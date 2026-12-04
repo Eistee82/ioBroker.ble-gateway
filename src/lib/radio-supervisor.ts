@@ -231,8 +231,10 @@ export class RadioSupervisor {
             return Promise.reject(new GatewayError('RADIO_UNAVAILABLE', GATEWAY_STOPPING));
         }
         if (!this.child) {
-            // Nothing runs, so there is nothing to close.
+            // Nothing runs, so there is nothing to close; but what the owner has queued must not
+            // reach the next process, whose epoch protection never saw this drop.
             if (method === 'dropOwner') {
+                this.failWaitersOf(owner);
                 return Promise.resolve({ closed: 0 } as T);
             }
             if (this.state === 'stopped' && !STARTING_METHODS.includes(method)) {
@@ -799,6 +801,22 @@ export class RadioSupervisor {
         for (const req of list) {
             this.timers.clearTimeout(req.timer);
             req.reject(error());
+        }
+    }
+
+    /** Ends the requests an owner has queued for the next process (its instance is gone). */
+    private failWaitersOf(owner: string): void {
+        const gone = this.waiters.filter(req => req.owner === owner);
+        if (!gone.length) {
+            return;
+        }
+        this.waiters = this.waiters.filter(req => req.owner !== owner);
+        for (const req of gone) {
+            this.timers.clearTimeout(req.timer);
+            req.timer = undefined;
+            req.reject(
+                new GatewayError('NOT_FOUND', `Request ${req.method} of ${owner} was closed: its owner is gone`),
+            );
         }
     }
 

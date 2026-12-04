@@ -654,6 +654,43 @@ describe('RadioSupervisor', () => {
         });
     });
 
+    describe('dropOwner while no worker runs', () => {
+        for (const [what, prepare] of [
+            ['restarting', async (sup, child) => child.exit(1, null)],
+            ['unavailable', async sup => sup.start()],
+        ]) {
+            it(`ends the queued requests of the dropped owner only (${what})`, async () => {
+                let sup;
+                let child;
+                if (what === 'restarting') {
+                    sup = setup({
+                        timing: { backoffMs: [200], readyWaitMs: 1000 },
+                        childOptions: () => ({ onReq: answerAll({ connectionId: 'gatt1' }) }),
+                    });
+                    child = await ready(sup);
+                    await prepare(sup, child);
+                    await waitFor(() => sup.status().state === 'restarting', 500, 'restarting');
+                } else {
+                    hciQueue = [new Error('no controller'), 1];
+                    sup = setup({
+                        timing: { backoffMs: [200], readyWaitMs: 1000 },
+                        childOptions: () => ({ onReq: answerAll({ connectionId: 'gatt1' }) }),
+                    });
+                    await prepare(sup);
+                    await waitFor(() => sup.status().state === 'unavailable', 500, 'unavailable');
+                }
+                const dropped = failure(sup.request('gattConnect', 'h.0', { address: ADDR }));
+                const other = sup.request('gattConnect', 'h.1', { address: ADDR });
+                expect(await sup.request('dropOwner', 'h.0', {})).to.deep.equal({ closed: 0 });
+                const e = await dropped;
+                expect(e.code).to.equal('NOT_FOUND');
+                expect(await other).to.deep.equal({ connectionId: 'gatt1' });
+                const last = children[children.length - 1];
+                expect(last.reqs('gattConnect').map(r => r.owner)).to.deep.equal(['h.1']);
+            });
+        }
+    });
+
     it('requests wait for readiness, then RADIO_UNAVAILABLE', async () => {
         const sup = setup({ childOptions: () => ({ autoState: 'poweredOff' }) });
         await sup.start();

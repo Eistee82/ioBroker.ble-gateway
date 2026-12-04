@@ -158,6 +158,8 @@ export declare class RadioSupervisor {
     private notReadyReason;
     /** Rejects the requests sent to the child. */
     private failPending;
+    /** Ends the requests an owner has queued for the next process (its instance is gone). */
+    private failWaitersOf;
     private failAll;
     private scheduleCheck;
     private check;
