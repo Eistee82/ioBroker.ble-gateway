@@ -48,6 +48,10 @@ export interface SupervisorTiming {
     requestSafetyMs: number;
     /** A restart starts the next child at the latest this long after the kill, exit or not. */
     exitWaitMs: number;
+    /** A child that has not reported a powered-on controller this long after its spawn is restarted. */
+    startupTimeoutMs: number;
+    /** The same, when the last reported power state is poweredOff (noble notices a controller that comes up later). */
+    offStartupTimeoutMs: number;
 }
 export declare const DEFAULT_SUPERVISOR_TIMING: SupervisorTiming;
 export interface RadioSupervisorOptions {
@@ -101,6 +105,8 @@ export declare class RadioSupervisor {
     private checkTimer;
     private powerLossTimer;
     private restartTimer;
+    private startupTimer;
+    private neverReadyRestarts;
     constructor(options: RadioSupervisorOptions);
     /**
      * Starts the radio process unless it runs; the first call fixes the
@@ -128,6 +134,8 @@ export declare class RadioSupervisor {
     private nextWait;
     /** The next start follows after `wait` ms and after the exit of `old`. */
     private scheduleStart;
+    /** A child that is not ready by then is restarted; a disabled controller gets the longer time. */
+    private scheduleStartupCheck;
     private restart;
     private kill;
     private onExit;

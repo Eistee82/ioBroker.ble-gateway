@@ -75,6 +75,10 @@ export interface SupervisorTiming {
     requestSafetyMs: number;
     /** A restart starts the next child at the latest this long after the kill, exit or not. */
     exitWaitMs: number;
+    /** A child that has not reported a powered-on controller this long after its spawn is restarted. */
+    startupTimeoutMs: number;
+    /** The same, when the last reported power state is poweredOff (noble notices a controller that comes up later). */
+    offStartupTimeoutMs: number;
 }
 
 export const DEFAULT_SUPERVISOR_TIMING: SupervisorTiming = {
@@ -87,6 +91,8 @@ export const DEFAULT_SUPERVISOR_TIMING: SupervisorTiming = {
     unloadKillMs: UNLOAD_KILL_MS,
     requestSafetyMs: 120000,
     exitWaitMs: 10000,
+    startupTimeoutMs: 30000,
+    offStartupTimeoutMs: 300000,
 };
 
 export interface RadioSupervisorOptions {
@@ -180,6 +186,9 @@ export class RadioSupervisor {
     private checkTimer: ioBroker.Timeout | undefined;
     private powerLossTimer: ioBroker.Timeout | undefined;
     private restartTimer: ioBroker.Timeout | undefined;
+    private startupTimer: ioBroker.Timeout | undefined;
+    // Restarts in a row of a radio that was never ready (only the first one is warned about).
+    private neverReadyRestarts = 0;
 
     public constructor(options: RadioSupervisorOptions) {
         this.opts = options;
@@ -397,6 +406,7 @@ export class RadioSupervisor {
         this.lastCheck = this.spawnedAt;
         this.setState('starting');
         this.scheduleCheck();
+        this.scheduleStartupCheck(child, this.timing.startupTimeoutMs, false);
         this.sendTo(child, { t: 'init', hciId: hci, debug: !!this.opts.debug(), title: this.opts.title });
     }
 
@@ -440,7 +450,26 @@ export class RadioSupervisor {
         }, wait);
     }
 
-    private restart(reason: string): void {
+    /** A child that is not ready by then is restarted; a disabled controller gets the longer time. */
+    private scheduleStartupCheck(child: Child, ms: number, final: boolean): void {
+        this.timers.clearTimeout(this.startupTimer);
+        this.startupTimer = this.timers.setTimeout(() => {
+            this.startupTimer = undefined;
+            if (child !== this.child || this.closed || child.wasReady) {
+                return;
+            }
+            if (!final && this.powerState === 'poweredOff') {
+                const rest = this.timing.offStartupTimeoutMs - this.timing.startupTimeoutMs;
+                if (rest > 0) {
+                    this.scheduleStartupCheck(child, rest, true);
+                    return;
+                }
+            }
+            this.restart(`controller hci${this.hci} did not become ready (state=${this.powerState})`, true);
+        }, ms);
+    }
+
+    private restart(reason: string, neverReady = false): void {
         const child = this.child;
         if (!child || this.closed) {
             return;
@@ -448,7 +477,15 @@ export class RadioSupervisor {
         this.child = undefined;
         this.clearTimers();
         const wait = this.nextWait();
-        this.log.warn(`Bluetooth radio process restarts in ${wait / 1000} s: ${reason}`);
+        const text = `Bluetooth radio process restarts in ${wait / 1000} s: ${reason}`;
+        if (neverReady && this.neverReadyRestarts > 0) {
+            this.log.debug(text);
+        } else {
+            this.log.warn(text);
+        }
+        if (neverReady) {
+            this.neverReadyRestarts++;
+        }
         this.restarts++;
         this.lastRestart = { ts: this.now(), reason };
         if (this.linkAddress) {
@@ -599,7 +636,10 @@ export class RadioSupervisor {
                 this.log.info(`Bluetooth controller hci${this.hci} is back`);
             }
             child.wasReady = true;
+            this.timers.clearTimeout(this.startupTimer);
+            this.startupTimer = undefined;
             if (this.state !== 'ready') {
+                this.neverReadyRestarts = 0;
                 this.setState('ready');
                 this.releaseWaiters(child);
                 this.syncFilters(child);
@@ -798,6 +838,8 @@ export class RadioSupervisor {
         this.powerLossTimer = undefined;
         this.timers.clearTimeout(this.restartTimer);
         this.restartTimer = undefined;
+        this.timers.clearTimeout(this.startupTimer);
+        this.startupTimer = undefined;
     }
 
     private forkWorker(_hciId: number): ChildLike {

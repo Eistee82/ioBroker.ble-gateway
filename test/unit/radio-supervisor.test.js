@@ -449,6 +449,79 @@ describe('RadioSupervisor', () => {
         await waitFor(() => children.length === 2, 500, 'second child');
     });
 
+    describe('a worker that never becomes ready', () => {
+        const STARTUP = { startupTimeoutMs: 100, offStartupTimeoutMs: 300 };
+
+        it('only unknown reported -> SIGKILL after startupTimeoutMs, respawn after the backoff', async () => {
+            const sup = setup({ timing: STARTUP, childOptions: i => (i === 0 ? { autoState: '' } : {}) });
+            await sup.start();
+            const first = children[0];
+            await sleep(60);
+            expect(first.killedWith).to.equal(undefined);
+            await waitFor(() => first.killedWith === 'SIGKILL', 500, 'kill');
+            expect(Date.now() - first.createdAt).to.be.within(95, 250);
+            expect(sup.status().restarts).to.equal(1);
+            expect(sup.status().lastRestart.reason).to.equal('controller hci1 did not become ready (state=unknown)');
+            expect(warns(/did not become ready/)).to.have.length(1);
+            await waitFor(() => children.length === 2, 500, 'second child');
+            expect(children[1].createdAt - first.killedAt).to.be.at.least(19);
+            await waitFor(() => sup.isReady(), 500, 'ready');
+        });
+
+        it('only poweredOff reported -> no restart before offStartupTimeoutMs, restart after it', async () => {
+            const sup = setup({
+                timing: STARTUP,
+                childOptions: i => (i === 0 ? { autoState: 'poweredOff' } : {}),
+            });
+            await sup.start();
+            const first = children[0];
+            await sleep(200);
+            expect(first.killedWith).to.equal(undefined);
+            await waitFor(() => first.killedWith === 'SIGKILL', 500, 'kill');
+            expect(Date.now() - first.createdAt).to.be.within(295, 450);
+            expect(sup.status().lastRestart.reason).to.equal(
+                'controller hci1 did not become ready (state=poweredOff)',
+            );
+        });
+
+        it('poweredOn within the timeout -> no restart', async () => {
+            const sup = setup({ timing: STARTUP });
+            await ready(sup);
+            await sleep(250);
+            expect(children).to.have.length(1);
+            expect(children[0].killedWith).to.equal(undefined);
+            expect(sup.status().restarts).to.equal(0);
+        });
+
+        it('poweredOn while waiting for a disabled controller -> no restart', async () => {
+            const sup = setup({ timing: STARTUP, childOptions: () => ({ autoState: 'poweredOff' }) });
+            await sup.start();
+            await sleep(150);
+            children[0].msg({ t: 'state', powerState: 'poweredOn', scanning: false });
+            await sleep(300);
+            expect(children).to.have.length(1);
+            expect(children[0].killedWith).to.equal(undefined);
+        });
+
+        it('a second never-ready restart in a row is logged at debug only', async () => {
+            const sup = setup({ timing: STARTUP, childOptions: i => (i < 2 ? { autoState: '' } : {}) });
+            await sup.start();
+            await waitFor(() => children.length === 3, 1500, 'third child');
+            await waitFor(() => sup.isReady(), 500, 'ready');
+            expect(sup.status().restarts).to.equal(2);
+            expect(warns(/did not become ready/)).to.have.length(1);
+            expect(logs.filter(l => l[0] === 'debug' && /did not become ready/.test(l[1]))).to.have.length(1);
+        });
+
+        it('other restart reasons keep their warning after a never-ready restart', async () => {
+            const sup = setup({ timing: STARTUP, childOptions: i => (i === 0 ? { autoState: '' } : {}) });
+            await sup.start();
+            await waitFor(() => sup.isReady() && children.length === 2, 1000, 'second child ready');
+            children[1].msg({ t: 'fail', reason: 'boom' });
+            expect(warns(/restarts in .*boom/)).to.have.length(1);
+        });
+    });
+
     it('requests wait for readiness, then RADIO_UNAVAILABLE', async () => {
         const sup = setup({ childOptions: () => ({ autoState: 'poweredOff' }) });
         await sup.start();

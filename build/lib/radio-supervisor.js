@@ -58,6 +58,8 @@ exports.DEFAULT_SUPERVISOR_TIMING = {
     unloadKillMs: radio_protocol_1.UNLOAD_KILL_MS,
     requestSafetyMs: 120000,
     exitWaitMs: 10000,
+    startupTimeoutMs: 30000,
+    offStartupTimeoutMs: 300000,
 };
 /** Methods that start a stopped radio process. */
 const STARTING_METHODS = ['gattConnect', 'diagScan', 'setFilters'];
@@ -102,6 +104,9 @@ class RadioSupervisor {
     checkTimer;
     powerLossTimer;
     restartTimer;
+    startupTimer;
+    // Restarts in a row of a radio that was never ready (only the first one is warned about).
+    neverReadyRestarts = 0;
     constructor(options) {
         this.opts = options;
         this.log = options.log;
@@ -306,6 +311,7 @@ class RadioSupervisor {
         this.lastCheck = this.spawnedAt;
         this.setState('starting');
         this.scheduleCheck();
+        this.scheduleStartupCheck(child, this.timing.startupTimeoutMs, false);
         this.sendTo(child, { t: 'init', hciId: hci, debug: !!this.opts.debug(), title: this.opts.title });
     }
     /** Wait before the next start; starts the series again after a stable run. */
@@ -346,7 +352,25 @@ class RadioSupervisor {
             }, this.timing.exitWaitMs);
         }, wait);
     }
-    restart(reason) {
+    /** A child that is not ready by then is restarted; a disabled controller gets the longer time. */
+    scheduleStartupCheck(child, ms, final) {
+        this.timers.clearTimeout(this.startupTimer);
+        this.startupTimer = this.timers.setTimeout(() => {
+            this.startupTimer = undefined;
+            if (child !== this.child || this.closed || child.wasReady) {
+                return;
+            }
+            if (!final && this.powerState === 'poweredOff') {
+                const rest = this.timing.offStartupTimeoutMs - this.timing.startupTimeoutMs;
+                if (rest > 0) {
+                    this.scheduleStartupCheck(child, rest, true);
+                    return;
+                }
+            }
+            this.restart(`controller hci${this.hci} did not become ready (state=${this.powerState})`, true);
+        }, ms);
+    }
+    restart(reason, neverReady = false) {
         const child = this.child;
         if (!child || this.closed) {
             return;
@@ -354,7 +378,16 @@ class RadioSupervisor {
         this.child = undefined;
         this.clearTimers();
         const wait = this.nextWait();
-        this.log.warn(`Bluetooth radio process restarts in ${wait / 1000} s: ${reason}`);
+        const text = `Bluetooth radio process restarts in ${wait / 1000} s: ${reason}`;
+        if (neverReady && this.neverReadyRestarts > 0) {
+            this.log.debug(text);
+        }
+        else {
+            this.log.warn(text);
+        }
+        if (neverReady) {
+            this.neverReadyRestarts++;
+        }
         this.restarts++;
         this.lastRestart = { ts: this.now(), reason };
         if (this.linkAddress) {
@@ -498,7 +531,10 @@ class RadioSupervisor {
                 this.log.info(`Bluetooth controller hci${this.hci} is back`);
             }
             child.wasReady = true;
+            this.timers.clearTimeout(this.startupTimer);
+            this.startupTimer = undefined;
             if (this.state !== 'ready') {
+                this.neverReadyRestarts = 0;
                 this.setState('ready');
                 this.releaseWaiters(child);
                 this.syncFilters(child);
@@ -682,6 +718,8 @@ class RadioSupervisor {
         this.powerLossTimer = undefined;
         this.timers.clearTimeout(this.restartTimer);
         this.restartTimer = undefined;
+        this.timers.clearTimeout(this.startupTimer);
+        this.startupTimer = undefined;
     }
     forkWorker(_hciId) {
         const workerPath = this.opts.workerPath ?? path.join(__dirname, 'radio-worker.js');
