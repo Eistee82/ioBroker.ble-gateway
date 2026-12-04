@@ -188,6 +188,10 @@ class GattProxy {
         }
     }
     async doConnect(owner, address, peripheral, connectMs, mtu, epoch) {
+        // The owner may have been dropped while this connect waited in the queue or for the scan pause.
+        if ((this.ownerEpoch.get(owner) ?? 0) !== epoch) {
+            throw new errors_1.GatewayError('NOT_FOUND', `Connection gatt${this.counter + 1} was closed`);
+        }
         if (peripheral.state === 'connected') {
             // No connection of ours uses this address (connect() checked that),
             // yet noble holds a link: the controller reported an earlier

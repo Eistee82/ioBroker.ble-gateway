@@ -501,6 +501,36 @@ describe('GATT proxy error codes', () => {
         expect(sent.filter(s => s.command === 'gattDisconnected')).to.deep.equal([]);
     });
 
+    it('a queued connect of a dropped owner never calls connectAsync', async () => {
+        const second = makePeripheral();
+        setup({ findPeripheral: async address => (address === ADDRESS ? peripheral : second) });
+        let attempts = 0;
+        second.connectAsync = () => {
+            attempts += 100;
+            return Promise.resolve();
+        };
+        peripheral.connectAsync = () => {
+            attempts++;
+            return new Promise(resolve =>
+                setTimeout(() => {
+                    peripheral.state = 'connected';
+                    resolve();
+                }, 60),
+            );
+        };
+        const first = proxy.connect(OTHER, { address: ADDRESS });
+        await timers.delay(10);
+        const queued = proxy.connect(OWNER, { address: '11:22:33:44:55:66' });
+        await timers.delay(10);
+        await proxy.dropOwner(OWNER);
+        const e = await rejection(queued);
+        expect(e.code).to.equal('NOT_FOUND');
+        expect(e.message).to.match(/^Connection gatt\d+ was closed$/);
+        expect(attempts).to.equal(1);
+        expect(second.state).to.equal('disconnected');
+        await first;
+    });
+
     it('dropOwner does not affect a connect of another owner', async () => {
         setup();
         peripheral.connectAsync = () =>
