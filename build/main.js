@@ -377,7 +377,9 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
     // ---- message router ---------------------------------------------------
     reply(obj, payload) {
         if (obj.callback) {
-            this.sendTo(obj.from, obj.command, payload, obj.callback);
+            // js-controller refuses a sendTo without a command name, and a reply must go out nonetheless.
+            const command = typeof obj.command === 'string' && obj.command ? obj.command : 'error';
+            this.sendTo(obj.from, command, payload, obj.callback);
         }
     }
     noteIgnoredReply(obj) {
@@ -390,7 +392,7 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
         }
     }
     async onAdapterMessage(obj) {
-        if (!obj?.command) {
+        if (!obj) {
             return;
         }
         if (obj.callback?.ack) {
@@ -400,6 +402,10 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
             return;
         }
         try {
+            if (!obj.command) {
+                this.reply(obj, (0, errors_1.toErrorPayload)(new errors_1.GatewayError('INVALID_ARGUMENT', 'Unknown command ""')));
+                return;
+            }
             await this.handleMessage(obj);
         }
         catch (e) {
@@ -451,6 +457,9 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
                 this.reply(obj, adapters);
                 break;
             }
+            default:
+                // A caller that waits for a reply must get one (a typo, a newer API, the default `send`).
+                this.reply(obj, (0, errors_1.toErrorPayload)(new errors_1.GatewayError('INVALID_ARGUMENT', `Unknown command "${String(obj.command)}"`)));
         }
     }
     // ---- GATT proxy -------------------------------------------------------

@@ -134,6 +134,36 @@ describe('adapter (main.ts) with a stub of js-controller', () => {
         }
     });
 
+    describe('requests the gateway does not know', () => {
+        it('an unknown command is answered with INVALID_ARGUMENT', async () => {
+            const res = await request('foo', {});
+            expect(res.code).to.equal('INVALID_ARGUMENT');
+            expect(res.error).to.equal('Unknown command "foo"');
+            // the default command of sendTo(instance, message)
+            expect((await request('send', 'hello')).code).to.equal('INVALID_ARGUMENT');
+            // commands are case sensitive
+            expect((await request('getstatus', {})).code).to.equal('INVALID_ARGUMENT');
+        });
+
+        it('a request without a command is answered, a reply that nobody waits for is not', async () => {
+            const res = await request('', {});
+            expect(res.code).to.equal('INVALID_ARGUMENT');
+            expect(res.error).to.equal('Unknown command ""');
+            const before = adapter.sent.length;
+            await adapter.options.message({ command: 'foo', message: {}, from: FROM, callback: { id: 99, ack: true } });
+            await adapter.options.message({ command: '', message: {}, from: FROM, callback: { id: 98, ack: true } });
+            // without a callback nobody waits either
+            await adapter.options.message({ command: 'foo', message: {}, from: FROM });
+            await adapter.options.message({ command: '', message: {}, from: FROM });
+            expect(adapter.sent.length).to.equal(before);
+        });
+
+        it('the known commands still work', async () => {
+            const status = await request('getStatus', {});
+            expect(status.radio.state).to.equal('stopped');
+        });
+    });
+
     describe('the alive watch of an owner without subscriptions', () => {
         it('stays while another connect of the owner is in flight', async function () {
             this.timeout(10000);
