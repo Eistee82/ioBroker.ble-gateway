@@ -162,6 +162,9 @@ async function listHciAdapters(timers: AdapterTimers): Promise<HciAdapterInfo[]>
 
 const errorText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
+// At most one debug line per this time about ignored late replies.
+const IGNORED_REPLY_LOG_MS = 60_000;
+
 class BleGatewayAdapter extends Adapter {
     declare public config: BleGatewayAdapterConfig;
 
@@ -171,6 +174,9 @@ class BleGatewayAdapter extends Adapter {
     // The controller the radio process was started for (the first start fixes it).
     // The controller that was announced as used (js-controller 8).
     private claimedHci = -1;
+    // Late replies that were ignored since the last debug line.
+    private ignoredReplies = 0;
+    private lastIgnoredLog = 0;
     private pruneTimer: ioBroker.Interval | undefined;
     // subscriberIds whose `.alive` foreign state we currently watch
     private readonly watchedAlive = new Set<string>();
@@ -411,8 +417,26 @@ class BleGatewayAdapter extends Adapter {
         }
     }
 
+    private noteIgnoredReply(obj: ioBroker.Message): void {
+        this.ignoredReplies++;
+        const now = Date.now();
+        if (now - this.lastIgnoredLog >= IGNORED_REPLY_LOG_MS) {
+            this.log.debug(
+                `Ignored ${this.ignoredReplies} late reply message(s), the last one: ${String(obj.command)} from ${String(obj.from)}`,
+            );
+            this.ignoredReplies = 0;
+            this.lastIgnoredLog = now;
+        }
+    }
+
     private async onAdapterMessage(obj: ioBroker.Message): Promise<void> {
         if (!obj?.command) {
+            return;
+        }
+        if (obj.callback?.ack) {
+            // A reply that nobody waits for any more (its sendTo timed out or the sender restarted),
+            // never a request. Answering it could start an endless ping-pong with the sender.
+            this.noteIgnoredReply(obj);
             return;
         }
         try {

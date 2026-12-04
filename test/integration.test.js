@@ -83,6 +83,34 @@ tests.integration(path.join(__dirname, '..'), {
                 expect(status.radio.state).to.equal('stopped');
             });
 
+            it('a reply that nobody waits for is ignored: no answer, nothing registered', async function () {
+                this.timeout(30000);
+                // The sender gave up on its request, so js-controller delivers the reply as an ordinary
+                // message with callback.ack true. Answering it would start a ping-pong with the sender.
+                const received = [];
+                const collect = (id, state) => {
+                    if (id === 'messagebox.system.adapter.test.0' && state?.message) {
+                        received.push(state.message);
+                    }
+                };
+                harness.on('stateChange', collect);
+                try {
+                    await harness.states.pushMessage('system.adapter.ble-gateway.0', {
+                        command: 'subscribe',
+                        message: { subscriptionId: 'late', filter: { macs: ['11:22:33:44:55:66'] } },
+                        from: 'system.adapter.test.0',
+                        callback: { ack: true, id: 987654, message: 'late', time: Date.now() },
+                    });
+                    await new Promise(resolve => setTimeout(resolve, 2000));
+                    expect(received).to.deep.equal([]);
+                    const status = await send('getStatus', {});
+                    expect(status.subscriptions).to.deep.equal([]);
+                    expect(status.radio.state).to.equal('stopped');
+                } finally {
+                    harness.removeListener('stateChange', collect);
+                }
+            });
+
             it('subscribe is accepted and starts the radio', async function () {
                 this.timeout(30000);
                 // The filter matches nothing the simulated noble advertises: packets sent to the
