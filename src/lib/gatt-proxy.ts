@@ -767,6 +767,11 @@ export class GattProxy {
 
     // Disconnect a link, bounded by a timeout; never throws.
     private async dropLink(peripheral: any, address: string): Promise<void> {
+        if (peripheral.state === 'disconnected') {
+            // Noble saw the link end: it forgot the connection handle, so a disconnect would address
+            // handle 0 of the controller and no event would answer it.
+            return;
+        }
         await this.withTimeout(
             Promise.resolve(peripheral.disconnectAsync()),
             DISCONNECT_TIMEOUT_MS,

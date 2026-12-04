@@ -106,6 +106,41 @@ describe('GATT proxy', () => {
         await proxy.disconnectAll();
     });
 
+    describe('a link that is lost during the service discovery', () => {
+        it('answers at once and sends no disconnect for a link that is gone', async () => {
+            // noble has set the state and forgotten the connection handle, so a disconnect would hang
+            // (and, with an undefined handle, address handle 0 of the controller).
+            peripheral.discoverAllServicesAndCharacteristicsAsync = async () => {
+                peripheral.state = 'disconnected';
+                throw new Error('Disconnected 8');
+            };
+            let disconnects = 0;
+            peripheral.disconnectAsync = () => {
+                disconnects++;
+                return new Promise(() => undefined);
+            };
+            const t0 = Date.now();
+            const e = await rejection(proxy.connect(OWNER, { address: ADDRESS }));
+            expect(e.code).to.equal('LINK_FAILED');
+            expect(e.message).to.equal('Disconnected 8');
+            expect(Date.now() - t0).to.be.below(500);
+            expect(disconnects).to.equal(0);
+        });
+
+        it('still disconnects a link that is up after another failure of the discovery', async () => {
+            peripheral.discoverAllServicesAndCharacteristicsAsync = async () => {
+                throw new Error('discovery failed');
+            };
+            let disconnects = 0;
+            peripheral.disconnectAsync = async () => {
+                disconnects++;
+                peripheral.state = 'disconnected';
+            };
+            await rejection(proxy.connect(OWNER, { address: ADDRESS }));
+            expect(disconnects).to.equal(1);
+        });
+    });
+
     describe('MTU', () => {
         it('reports the MTU of the link and requests noble’s default without `mtu`', async () => {
             const r = await proxy.connect(OWNER, { address: ADDRESS });
