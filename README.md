@@ -2,7 +2,7 @@
 
 # ioBroker.ble-gateway
 
-A central BLE gateway for ioBroker. Exactly **one** controller can be owned per process, so this adapter owns the Bluetooth (HCI) controller, scans passively, and **shares BLE advertisement packets** with any number of other adapters over the ioBroker message bus.
+A central BLE gateway for ioBroker. Exactly **one** controller can be owned per process, so this adapter owns the Bluetooth (HCI) controller, scans actively, and **shares BLE advertisement packets** with any number of other adapters over the ioBroker message bus.
 
 Other adapters subscribe with a packet filter (MAC, service UUID, name prefix, manufacturer id), receive matching advertisements as `blePacket` messages, and unsubscribe on stop. **No controller is opened until the first adapter subscribes.**
 
@@ -11,7 +11,7 @@ Other adapters subscribe with a packet filter (MAC, service UUID, name prefix, m
 ```
   some-adapter.0 ──subscribe{macs:[…]}──▶ ┌───────────────┐
   other-adapter.0 ─subscribe{uuid:[…]}──▶ │ ble-gateway.0 │──noble──▶ HCI controller
-                                           │ owns the BLE  │   (passive scan)
+                                           │ owns the BLE  │   (active scan)
   some-adapter.0  ◀──── 'blePacket' ────── │   controller  │
   other-adapter.0 ◀──── 'blePacket' ────── └───────────────┘
 ```
@@ -23,8 +23,9 @@ Other adapters subscribe with a packet filter (MAC, service UUID, name prefix, m
 - If the controller drops off (USB dongles sometimes re-enumerate after a
   firmware hang, often under a new `hciX`) and is not back within 15 s, or the
   scan stops delivering advertisements even after a restart of the scan, the
-  gateway restarts itself and opens the controller by its MAC again. Clients
-  re-subscribe automatically.
+  gateway restarts its [radio process](#radio-process) and opens the controller by
+  its MAC again. Subscriptions are kept; they simply apply again as soon as the
+  radio process is back.
 
 - Adapters that need to **talk** to a device (connect, read, write, notify) use
   the [GATT proxy](#gatt-proxy): the gateway holds the connection on their
@@ -33,6 +34,40 @@ Other adapters subscribe with a packet filter (MAC, service UUID, name prefix, m
   connection closed — or after 15 s at the latest, so long-lived connections do
   not starve the advertisement subscribers. Toggling the scan around every
   single connect made cheap USB controllers (Realtek RTL8761B) crash.
+- **Retries and pauses are the business of the controlling adapter.** The
+  gateway makes one attempt per request, blocks no device, repeats nothing on its
+  own and refuses no device because of a weak signal. It reports what the
+  caller needs to decide (see [Error codes](#error-codes)).
+
+## Radio process
+
+noble, the scan and all GATT connections run in a separate child process
+(`radio-worker`), forked by the adapter. A hang in the radio code (blocking HCI
+calls have been seen to stall a process for over a minute) therefore no longer
+freezes the adapter or js-controller. This also holds in compact mode.
+
+- The radio process sends a heartbeat every 1 s. If it stays away for 10 s, the
+  adapter kills the process (SIGKILL) and starts it again.
+- Every restart follows the same waiting times, whether the process crashed or was
+  killed: 1, 2, 5, 10, 30, then 60 s. After 5 minutes of stable running the series
+  starts again at 1 s.
+- A restart answers pending requests with `RADIO_RESTART`, reports every open GATT
+  connection to its owner as `gattDisconnected` (reason `radio restarted`), and logs
+  a warning with the reason. Subscriptions stay; filters and scan are re-applied
+  when the new process is ready. A request that arrives while the process starts
+  waits up to 15 s for it.
+- On unload the radio process is asked to stop and is killed after about 3 s. If
+  the adapter process dies, the radio process ends itself.
+- The radio process has a limited V8 heap (128 MB).
+- `info.connection` is true while the radio process is ready and the controller
+  is on.
+
+`getStatus` reports it in `radio`:
+
+```js
+radio: { state, pid, hciId, restarts, maxLagMs, lastRestart: { ts, reason, address? } }
+// state: stopped | starting | ready | unavailable | restarting | stopping
+```
 
 ## Configuration
 
@@ -70,7 +105,7 @@ sendTo('ble-gateway.0', 'unsubscribe', {});                            // all of
 ### `getStatus`
 ```js
 sendTo('ble-gateway.0', 'getStatus', null, res => console.log(res));
-// { controller: {hciId, powerState, scanning}, subscribers, subscriptions: [...] }
+// { controller: {hciId, powerState, scanning}, subscribers, subscriptions: [...], connections: [...], radio: {...} }
 ```
 
 ### Receiving packets — `blePacket` (gateway → your adapter)
@@ -97,7 +132,7 @@ Every connection belongs to the instance that opened it; only that instance can
 use it, and the gateway closes all its connections when it stops (its `alive`
 state turns false) or sends `unsubscribe {}`. Binary values are **HEX strings**,
 UUIDs may be short (`fff1`) or long. Every command answers `{ ok: true, … }` or
-`{ error: '…' }`.
+`{ error: '…', code: '…' }` (see [Error codes](#error-codes)).
 
 | Command               | Payload                                                              | Answer                                                   |
 |-----------------------|----------------------------------------------------------------------|----------------------------------------------------------|
@@ -130,6 +165,35 @@ UUIDs may be short (`fff1`) or long. Every command answers `{ ok: true, … }` o
 - An error response of the device (e.g. *write not permitted*) fails the command
   at once with `ATT error 0x03 (write not permitted) on …`, instead of a timeout.
 
+### Error codes
+
+An error answer keeps the `error` text as before and adds `code`. Depending on the
+case it also carries `hciStatus` (the HCI status with which the radio link aborted
+the connection attempt), `attError` (the ATT error code of the device), and
+`rssi` and `rssiAgeMs` (the last RSSI measured for the device and how old it is).
+
+| Code                | Meaning                                                              |
+|---------------------|----------------------------------------------------------------------|
+| `INVALID_ARGUMENT`  | invalid arguments                                                    |
+| `DEVICE_NOT_SEEN`   | the device was not seen in time                                      |
+| `NOT_FOUND`         | unknown connection, characteristic or descriptor                     |
+| `BUSY`              | a connect is already running, the device belongs to another instance, or a diagnostic scan runs |
+| `LINK_FAILED`       | the radio link aborted the connection attempt, e.g. with HCI 0x3E    |
+| `TIMEOUT`           | timeout                                                              |
+| `ATT_ERROR`         | the device reported an ATT error                                     |
+| `RADIO_RESTART`     | the radio process is restarting                                      |
+| `RADIO_UNAVAILABLE` | the controller is missing or powered off                             |
+| `INTERNAL`          | any other error                                                      |
+
+- The error texts did not change; the code is an addition.
+- A GATT operation that times out (5 s) closes the link: after that the link is
+  not trustworthy any more. The owner gets `gattDisconnected` with reason
+  `ATT timeout`, and the operation answers `TIMEOUT`.
+- `subscribe` is declarative: a valid one is always accepted and stays until it is
+  removed or the subscriber dies, even while the radio process restarts or the
+  controller is missing (then the answer has `controller.scanning: false` and the
+  log a warning).
+
 Pushed by the gateway to the owner (no answer expected):
 
 ```js
@@ -147,7 +211,7 @@ into your own adapter**. It handles subscribe/unsubscribe, converts HEX back to
 `system.adapter.ble-gateway.0.alive`, so `stateChange` must be forwarded to
 `handleStateChange()`). If the gateway is not running yet, subscriptions are sent
 as soon as it starts; open GATT connections are reported via `onDisconnect` when
-it stops. An optional third constructor argument `onConnectionChange(connected)`
+it stops. The errors it throws carry `code` and the additional fields. An optional third constructor argument `onConnectionChange(connected)`
 tells you when the gateway confirmed a subscription or went away.
 Its timeouts run on the adapter's own `setTimeout`/`clearTimeout`, which
 js-controller clears when the adapter stops; a mock adapter in your unit tests
@@ -198,14 +262,15 @@ service UUID as plain string, like before.
 
 | State                | Type    | Description                              |
 |----------------------|---------|------------------------------------------|
-| `info.connection`    | boolean | Controller open and scanning             |
+| `info.connection`    | boolean | Radio process ready and controller on    |
 | `info.subscribers`   | number  | Number of subscribed adapters            |
 | `info.subscriptions` | string  | JSON list of active subscriptions        |
 | `info.connections`   | number  | Open GATT connections                    |
 
 ## Requirements
 
-- Linux with BlueZ (`apt install bluez libbluetooth-dev`) or macOS.
+- Linux with BlueZ (`apt install bluez libbluetooth-dev`). Other systems, macOS included, are not supported.
+- On small systems (e.g. 1 GB Raspberry Pi) do not install this adapter from GitHub: npm builds the dependencies there and can run out of memory. Install a packed tarball (`npm pack`) instead.
 - Node.js ≥ 22.19.0.
 - The adapter must be allowed to access the HCI socket (typically run as root or with `setcap`).
 
@@ -214,6 +279,15 @@ service UUID as plain string, like before.
    Placeholder for the next version (at the beginning of the line):
    ### **WORK IN PROGRESS**
 -->
+### 0.3.0-alpha.0 (2026-12-04)
+* The BLE radio (noble, scan and GATT) runs in its own child process. The adapter watches a heartbeat (1 s), kills the process after 10 s without it and restarts it after 1, 2, 5, 10, 30 and 60 s instead of freezing. `getStatus` reports `radio`
+* Errors carry a `code` (`INVALID_ARGUMENT`, `DEVICE_NOT_SEEN`, `NOT_FOUND`, `BUSY`, `LINK_FAILED`, `TIMEOUT`, `ATT_ERROR`, `RADIO_RESTART`, `RADIO_UNAVAILABLE`, `INTERNAL`) and, where known, `hciStatus`, `attError`, `rssi` and `rssiAgeMs`; the error texts are unchanged. The client helper passes them on
+* Subscriptions are declarative and survive a restart of the radio process; `info.connection` means radio process ready and controller on
+* A GATT operation that times out closes the link and reports `gattDisconnected` (reason `ATT timeout`)
+* The scan start and stop have timeouts, a failed start is retried, and foreign scan stops are debounced
+* Retries and pauses are left to the controlling adapter; the gateway blocks no device
+* Linux only (the macOS entry was wrong); the scan is active, not passive
+
 ### 0.2.1 (2026-12-02)
 * (@GermanBluefox) The settings page is translated into all languages (the translation files held texts of another adapter)
 * (@GermanBluefox) The controller is passed to noble directly instead of through the environment variable `NOBLE_HCI_DEVICE_ID`

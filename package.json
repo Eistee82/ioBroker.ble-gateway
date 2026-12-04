@@ -1,6 +1,6 @@
 {
   "name": "iobroker.ble-gateway",
-  "version": "0.2.1",
+  "version": "0.3.0-alpha.0",
   "description": "Central BLE gateway that owns the Bluetooth controller and shares advertisement packets with other adapters",
   "author": {
     "name": "bluefox",
@@ -21,8 +21,7 @@
     "node": ">=22.19.0"
   },
   "os": [
-    "linux",
-    "darwin"
+    "linux"
   ],
   "repository": {
     "type": "git",
