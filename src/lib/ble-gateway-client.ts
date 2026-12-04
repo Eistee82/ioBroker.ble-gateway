@@ -54,6 +54,12 @@
 //
 // `handleMessage` must be called for every message: notifications arrive as
 // 'gattNotify', unexpected link loss as 'gattDisconnected' (see onDisconnect).
+//
+// Errors: a failed request rejects with a `BleGatewayError`. Its `message` is the
+// gateway's error text; `code` is a stable machine-readable string such as
+// 'LINK_FAILED' or 'RADIO_RESTART' (undefined for gateways older than 0.3.0), and
+// `hciStatus`, `attError`, `rssi` and `rssiAgeMs` are set when the gateway knows them.
+// Branch on `code` where possible instead of matching the message text.
 // ---------------------------------------------------------------------------
 
 export interface BleGatewayFilter {
@@ -165,6 +171,15 @@ const RETRY_DELAY_MS = 10000;
 
 /** Rejection of `request()` when the gateway did not answer in time. */
 export class BleGatewayTimeoutError extends Error {}
+
+/** Rejection of `request()` when the gateway answered `{ error }`. Fields besides `message` are optional. */
+export class BleGatewayError extends Error {
+    public code?: string;
+    public hciStatus?: number;
+    public attError?: number;
+    public rssi?: number;
+    public rssiAgeMs?: number;
+}
 
 /** An open GATT connection held by the gateway on behalf of this adapter. */
 export class BleGattConnection {
@@ -470,11 +485,33 @@ export class BleGatewayClient {
                     }
                     settled = true;
                     this.adapter.clearTimeout(timer);
-                    const r = res as { error?: unknown } | null | undefined;
+                    const r = res as
+                        | {
+                              error?: unknown;
+                              code?: unknown;
+                              hciStatus?: unknown;
+                              attError?: unknown;
+                              rssi?: unknown;
+                              rssiAgeMs?: unknown;
+                          }
+                        | null
+                        | undefined;
                     if (res instanceof Error) {
                         reject(res);
                     } else if (r && typeof r === 'object' && r.error) {
-                        reject(new Error(typeof r.error === 'string' ? r.error : JSON.stringify(r.error)));
+                        const err = new BleGatewayError(
+                            typeof r.error === 'string' ? r.error : JSON.stringify(r.error),
+                        );
+                        if (typeof r.code === 'string') {
+                            err.code = r.code;
+                        }
+                        for (const k of ['hciStatus', 'attError', 'rssi', 'rssiAgeMs'] as const) {
+                            const v = r[k];
+                            if (typeof v === 'number') {
+                                err[k] = v;
+                            }
+                        }
+                        reject(err);
                     } else {
                         resolve(res as T);
                     }

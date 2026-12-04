@@ -68,6 +68,14 @@ interface AdapterLike {
 /** Rejection of `request()` when the gateway did not answer in time. */
 export declare class BleGatewayTimeoutError extends Error {
 }
+/** Rejection of `request()` when the gateway answered `{ error }`. Fields besides `message` are optional. */
+export declare class BleGatewayError extends Error {
+    code?: string;
+    hciStatus?: number;
+    attError?: number;
+    rssi?: number;
+    rssiAgeMs?: number;
+}
 /** An open GATT connection held by the gateway on behalf of this adapter. */
 export declare class BleGattConnection {
     readonly id: string;
