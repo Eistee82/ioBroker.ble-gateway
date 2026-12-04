@@ -184,7 +184,7 @@ the connection attempt), `attError` (the ATT error code of the device), and
 
 | Code                | Meaning                                                              |
 |---------------------|----------------------------------------------------------------------|
-| `INVALID_ARGUMENT`  | invalid arguments                                                    |
+| `INVALID_ARGUMENT`  | invalid arguments, an unknown or empty command (it is answered, not ignored), or a sender that cannot own subscriptions or connections |
 | `DEVICE_NOT_SEEN`   | the device was not seen in time                                      |
 | `NOT_FOUND`         | unknown connection, characteristic or descriptor                     |
 | `BUSY`              | a connect is already running, the device belongs to another instance, or a diagnostic scan runs |
@@ -192,7 +192,7 @@ the connection attempt), `attError` (the ATT error code of the device), and
 | `TIMEOUT`           | timeout                                                              |
 | `ATT_ERROR`         | the device reported an ATT error                                     |
 | `RADIO_RESTART`     | the radio process is restarting                                      |
-| `RADIO_UNAVAILABLE` | the controller is missing or powered off                             |
+| `RADIO_UNAVAILABLE` | the controller is missing, powered off, or was lost during an operation (noble's `cleanup` and `Cannot connect while adapter state is ...` errors; their texts are passed on unchanged) |
 | `INTERNAL`          | any other error                                                      |
 
 - The error texts did not change; the code is an addition.
@@ -299,6 +299,7 @@ service UUID as plain string, like before.
 * Retries and pauses are left to the controlling adapter; the gateway blocks no device
 * Linux only (the macOS entry was wrong); the scan is active, not passive
 * Replies that arrive after their request was given up (`callback.ack` true) are ignored by the gateway and swallowed by the client helper, so two adapters cannot bounce a message back and forth forever; the README states the rule for adapter authors
+* No message can act as the gateway itself: subscribe, unsubscribe and the GATT commands refuse a sender that is empty, is `adapter`, or contains `*` or whitespace (`INVALID_ARGUMENT`); requests without a valid callback id are not answered; the peripheral cache is cleared from the power state noble reports
 
 ### 0.2.1 (2026-12-02)
 * (@GermanBluefox) The settings page is translated into all languages (the translation files held texts of another adapter)
