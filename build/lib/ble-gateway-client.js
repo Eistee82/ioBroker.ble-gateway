@@ -55,6 +55,8 @@
 //
 // `handleMessage` must be called for every message: notifications arrive as
 // 'gattNotify', unexpected link loss as 'gattDisconnected' (see onDisconnect).
+// It also swallows late replies of the gateway (callback.ack true, for a request that
+// nobody waits for any more) and returns true, so your handler never answers them.
 //
 // Errors: a failed request rejects with a `BleGatewayError`. Its `message` is the
 // gateway's error text; `code` is a stable machine-readable string such as
@@ -232,10 +234,15 @@ class BleGattConnection {
     }
 }
 exports.BleGattConnection = BleGattConnection;
+// At most one debug line per this time about ignored late replies.
+const LATE_REPLY_LOG_MS = 60_000;
 class BleGatewayClient {
     adapter;
     gateway;
     aliveId;
+    gatewayId;
+    lateReplies = 0;
+    lastLateLog = 0;
     onConnectionChange;
     entries = new Map();
     gattConnections = new Map();
@@ -256,7 +263,8 @@ class BleGatewayClient {
     constructor(adapter, gatewayInstance = 'ble-gateway.0', onConnectionChange) {
         this.adapter = adapter;
         this.gateway = gatewayInstance;
-        this.aliveId = `system.adapter.${this.gateway}.alive`;
+        this.gatewayId = `system.adapter.${this.gateway}`;
+        this.aliveId = `${this.gatewayId}.alive`;
         this.onConnectionChange = onConnectionChange;
     }
     /** True while the gateway instance is running (its `alive` state is true). */
@@ -361,10 +369,26 @@ class BleGatewayClient {
     forget(connectionId) {
         this.gattConnections.delete(connectionId);
     }
+    noteLateReply(obj) {
+        this.lateReplies++;
+        const now = Date.now();
+        if (now - this.lastLateLog >= LATE_REPLY_LOG_MS) {
+            this.adapter.log.debug(`Ignored ${this.lateReplies} late reply message(s) of the gateway, the last one: ${String(obj.command)}`);
+            this.lateReplies = 0;
+            this.lastLateLog = now;
+        }
+    }
     /** Call from your adapter's `message` handler. Returns true if the message was for this helper. */
     handleMessage(obj) {
         if (!obj) {
             return false;
+        }
+        if (obj.callback?.ack && obj.from === this.gatewayId) {
+            // A reply of the gateway that nobody waits for (its request timed out or this adapter
+            // restarted). Never act on it and never let the host adapter answer it: two adapters that
+            // both answer unknown commands would bounce it back and forth forever.
+            this.noteLateReply(obj);
+            return true;
         }
         switch (obj.command) {
             case 'blePacket': {

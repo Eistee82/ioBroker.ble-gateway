@@ -121,6 +121,9 @@ export declare class BleGatewayClient {
     private readonly adapter;
     private readonly gateway;
     private readonly aliveId;
+    private readonly gatewayId;
+    private lateReplies;
+    private lastLateLog;
     private readonly onConnectionChange?;
     private readonly entries;
     private readonly gattConnections;
@@ -159,6 +162,7 @@ export declare class BleGatewayClient {
      */
     request<T = Record<string, unknown>>(command: string, message: unknown, timeoutMs?: number): Promise<T>;
     forget(connectionId: string): void;
+    private noteLateReply;
     /** Call from your adapter's `message` handler. Returns true if the message was for this helper. */
     handleMessage(obj: ioBroker.Message | undefined): boolean;
     /**

@@ -55,3 +55,69 @@ describe('ble-gateway-client errors', () => {
         expect(e.message).to.equal('{"a":1}');
     });
 });
+
+describe('ble-gateway-client late replies', () => {
+    function makeSpy() {
+        const sent = [];
+        const adapter = {
+            log: { info() {}, warn() {}, error() {}, debug() {} },
+            sendTo: (...args) => sent.push(args),
+            subscribeForeignStatesAsync: async () => {},
+            unsubscribeForeignStatesAsync: async () => {},
+            getForeignStateAsync: async () => ({ val: true }),
+            setTimeout: (cb, ms) => setTimeout(cb, ms),
+            clearTimeout: t => clearTimeout(t),
+        };
+        return { client: new BleGatewayClient(adapter), sent };
+    }
+    const late = from => ({
+        command: 'subscribe',
+        message: { subscriptionId: 'x' },
+        from,
+        callback: { ack: true, id: 5, message: {}, time: Date.now() },
+    });
+
+    it('swallows a late reply from the gateway and sends nothing', () => {
+        const { client, sent } = makeSpy();
+        expect(client.handleMessage(late('system.adapter.ble-gateway.0'))).to.equal(true);
+        expect(sent).to.deep.equal([]);
+    });
+
+    it('swallows late replies of a gateway with another instance number', () => {
+        const adapter = makeSpy().client;
+        const other = new BleGatewayClient(
+            {
+                log: { info() {}, warn() {}, error() {}, debug() {} },
+                sendTo() {},
+                subscribeForeignStatesAsync: async () => {},
+                unsubscribeForeignStatesAsync: async () => {},
+                getForeignStateAsync: async () => ({ val: true }),
+                setTimeout: (cb, ms) => setTimeout(cb, ms),
+                clearTimeout: t => clearTimeout(t),
+            },
+            'ble-gateway.1',
+        );
+        expect(adapter.handleMessage(late('system.adapter.ble-gateway.1'))).to.equal(false);
+        expect(other.handleMessage(late('system.adapter.ble-gateway.1'))).to.equal(true);
+    });
+
+    it('does not swallow a late reply from another sender', () => {
+        const { client } = makeSpy();
+        expect(client.handleMessage(late('system.adapter.other.0'))).to.equal(false);
+    });
+
+    it('pushes from the gateway are handled as before', () => {
+        const { client } = makeSpy();
+        const from = 'system.adapter.ble-gateway.0';
+        const callback = { ack: false, id: 1 };
+        expect(client.handleMessage({ command: 'blePacket', message: { subscriptionId: 'none' }, from })).to.equal(
+            true,
+        );
+        expect(client.handleMessage({ command: 'gattNotify', message: {}, from, callback })).to.equal(true);
+        expect(client.handleMessage({ command: 'gattDisconnected', message: {}, from })).to.equal(true);
+        expect(client.handleMessage({ command: 'myCommand', message: {}, from: 'system.adapter.other.0' })).to.equal(
+            false,
+        );
+        expect(client.handleMessage(undefined)).to.equal(false);
+    });
+});
