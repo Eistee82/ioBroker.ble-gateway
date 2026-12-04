@@ -179,6 +179,8 @@ class BleGatewayAdapter extends Adapter {
     private pruneTimer: ioBroker.Interval | undefined;
     // subscriberIds whose `.alive` foreign state we currently watch
     private readonly watchedAlive = new Set<string>();
+    // gattConnect requests in flight per owner: their owner stays watched until the last one is over.
+    private readonly connectsInFlight = new Map<string, number>();
     // A diagnostic scan (admin "scan" button) is running.
     private diagRunning = false;
     // Last values written to info.connection / info.connections.
@@ -369,7 +371,11 @@ class BleGatewayAdapter extends Adapter {
 
     // Stop watching an instance once it has neither subscriptions nor GATT connections.
     private async maybeUnwatch(clientId: string): Promise<void> {
-        if (!this.registry.hasSubscriber(clientId) && !this.radio.hasOwner(clientId)) {
+        if (
+            !this.registry.hasSubscriber(clientId) &&
+            !this.radio.hasOwner(clientId) &&
+            !this.connectsInFlight.has(clientId)
+        ) {
             await this.unwatchAlive(clientId);
         }
     }
@@ -504,11 +510,18 @@ class BleGatewayAdapter extends Adapter {
                 case 'gattConnect': {
                     await this.startRadio();
                     // Watch first, so a client dying mid-connect is still noticed.
-                    await this.watchAlive(owner);
+                    this.connectsInFlight.set(owner, (this.connectsInFlight.get(owner) ?? 0) + 1);
                     try {
+                        await this.watchAlive(owner);
                         const r = await call<Record<string, unknown>>('gattConnect');
                         result = { ok: true, ...r };
                     } finally {
+                        const left = (this.connectsInFlight.get(owner) ?? 1) - 1;
+                        if (left > 0) {
+                            this.connectsInFlight.set(owner, left);
+                        } else {
+                            this.connectsInFlight.delete(owner);
+                        }
                         await this.maybeUnwatch(owner);
                     }
                     break;

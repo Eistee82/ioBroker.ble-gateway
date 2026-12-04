@@ -163,6 +163,8 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
     pruneTimer;
     // subscriberIds whose `.alive` foreign state we currently watch
     watchedAlive = new Set();
+    // gattConnect requests in flight per owner: their owner stays watched until the last one is over.
+    connectsInFlight = new Map();
     // A diagnostic scan (admin "scan" button) is running.
     diagRunning = false;
     // Last values written to info.connection / info.connections.
@@ -334,7 +336,9 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
     }
     // Stop watching an instance once it has neither subscriptions nor GATT connections.
     async maybeUnwatch(clientId) {
-        if (!this.registry.hasSubscriber(clientId) && !this.radio.hasOwner(clientId)) {
+        if (!this.registry.hasSubscriber(clientId) &&
+            !this.radio.hasOwner(clientId) &&
+            !this.connectsInFlight.has(clientId)) {
             await this.unwatchAlive(clientId);
         }
     }
@@ -460,12 +464,20 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
                 case 'gattConnect': {
                     await this.startRadio();
                     // Watch first, so a client dying mid-connect is still noticed.
-                    await this.watchAlive(owner);
+                    this.connectsInFlight.set(owner, (this.connectsInFlight.get(owner) ?? 0) + 1);
                     try {
+                        await this.watchAlive(owner);
                         const r = await call('gattConnect');
                         result = { ok: true, ...r };
                     }
                     finally {
+                        const left = (this.connectsInFlight.get(owner) ?? 1) - 1;
+                        if (left > 0) {
+                            this.connectsInFlight.set(owner, left);
+                        }
+                        else {
+                            this.connectsInFlight.delete(owner);
+                        }
                         await this.maybeUnwatch(owner);
                     }
                     break;
