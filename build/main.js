@@ -160,6 +160,7 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
     // Late replies that were ignored since the last debug line.
     ignoredReplies = 0;
     lastIgnoredLog = 0;
+    lastBadCallbackLog = 0;
     pruneTimer;
     // subscriberIds whose `.alive` foreign state we currently watch
     watchedAlive = new Set();
@@ -377,11 +378,27 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
     }
     // ---- message router ---------------------------------------------------
     reply(obj, payload) {
-        if (obj.callback) {
-            // js-controller refuses a sendTo without a command name, and a reply must go out nonetheless.
-            const command = typeof obj.command === 'string' && obj.command ? obj.command : 'error';
-            this.sendTo(obj.from, command, payload, obj.callback);
+        const callback = obj.callback;
+        if (!callback) {
+            return;
         }
+        // js-controller sends a new message (not a reply) for a callback object without a usable id,
+        // and the gateway would send an arbitrary command in its own name. Such a request is not answered.
+        const id = callback?.id;
+        const valid = typeof callback === 'object' &&
+            !Array.isArray(callback) &&
+            ((typeof id === 'number' && Number.isFinite(id)) || (typeof id === 'string' && id !== ''));
+        if (!valid) {
+            const now = Date.now();
+            if (now - this.lastBadCallbackLog >= IGNORED_REPLY_LOG_MS) {
+                this.lastBadCallbackLog = now;
+                this.log.debug(`Not answering ${String(obj.command)} from ${String(obj.from)}: no valid callback`);
+            }
+            return;
+        }
+        // js-controller refuses a sendTo without a command name, and a reply must go out nonetheless.
+        const command = typeof obj.command === 'string' && obj.command ? obj.command : 'error';
+        this.sendTo(obj.from, command, payload, obj.callback);
     }
     noteIgnoredReply(obj) {
         this.ignoredReplies++;

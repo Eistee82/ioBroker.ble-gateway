@@ -201,6 +201,25 @@ describe('adapter (main.ts) with a stub of js-controller', () => {
         });
     });
 
+    describe('requests with a callback that is no valid callback', () => {
+        it('are not answered; a normal request is answered exactly once', async () => {
+            const before = adapter.sent.length;
+            for (const callback of ['x', {}, { id: '' }, { id: {} }, { id: null }, [], 5, true]) {
+                await adapter.options.message({ command: 'getStatus', message: {}, from: FROM, callback });
+                await adapter.options.message({ command: 'foo', message: {}, from: FROM, callback });
+                await adapter.options.message({ command: 'subscribe', message: {}, from: 'adapter', callback });
+            }
+            expect(adapter.sent.length).to.equal(before);
+            expect(adapter.logs.filter(l => l[0] === 'debug' && /no valid callback/.test(l[1]))).to.have.length(1);
+
+            await request('getStatus', {});
+            expect(adapter.sent.length).to.equal(before + 1);
+            // a callback id that is a non-empty string is fine
+            await adapter.options.message({ command: 'getStatus', message: {}, from: FROM, callback: { id: 'abc' } });
+            expect(adapter.sent.length).to.equal(before + 2);
+        });
+    });
+
     describe('a subscriber that dies while the gateway unloads', () => {
         it('raises no unhandled rejection', async function () {
             this.timeout(10000);

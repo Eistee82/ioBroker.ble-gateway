@@ -176,6 +176,7 @@ class BleGatewayAdapter extends Adapter {
     // Late replies that were ignored since the last debug line.
     private ignoredReplies = 0;
     private lastIgnoredLog = 0;
+    private lastBadCallbackLog = 0;
     private pruneTimer: ioBroker.Interval | undefined;
     // subscriberIds whose `.alive` foreign state we currently watch
     private readonly watchedAlive = new Set<string>();
@@ -418,11 +419,28 @@ class BleGatewayAdapter extends Adapter {
     // ---- message router ---------------------------------------------------
 
     private reply(obj: ioBroker.Message, payload: unknown): void {
-        if (obj.callback) {
-            // js-controller refuses a sendTo without a command name, and a reply must go out nonetheless.
-            const command = typeof obj.command === 'string' && obj.command ? obj.command : 'error';
-            this.sendTo(obj.from, command, payload, obj.callback);
+        const callback: unknown = obj.callback;
+        if (!callback) {
+            return;
         }
+        // js-controller sends a new message (not a reply) for a callback object without a usable id,
+        // and the gateway would send an arbitrary command in its own name. Such a request is not answered.
+        const id = (callback as { id?: unknown } | null)?.id;
+        const valid =
+            typeof callback === 'object' &&
+            !Array.isArray(callback) &&
+            ((typeof id === 'number' && Number.isFinite(id)) || (typeof id === 'string' && id !== ''));
+        if (!valid) {
+            const now = Date.now();
+            if (now - this.lastBadCallbackLog >= IGNORED_REPLY_LOG_MS) {
+                this.lastBadCallbackLog = now;
+                this.log.debug(`Not answering ${String(obj.command)} from ${String(obj.from)}: no valid callback`);
+            }
+            return;
+        }
+        // js-controller refuses a sendTo without a command name, and a reply must go out nonetheless.
+        const command = typeof obj.command === 'string' && obj.command ? obj.command : 'error';
+        this.sendTo(obj.from, command, payload, obj.callback);
     }
 
     private noteIgnoredReply(obj: ioBroker.Message): void {
