@@ -3,7 +3,6 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import type {
     BleFilter,
     BleGatewayAdapterConfig,
-    BlePacket,
     ControllerInfo,
     GattCharPayload,
     GattConnectPayload,
@@ -21,7 +20,15 @@ import { readHciInfos } from './lib/hci-info';
 import type { AdapterTimers } from './lib/timers';
 import { GattProxy } from './lib/gatt-proxy';
 import { applyNobleHciPatch } from './lib/noble-hci-patch';
-import { normalizeUuid } from './lib/uuid';
+import {
+    isEmptyFilter,
+    matchesFilter,
+    matchesPrefix,
+    normalizeFilter,
+    parsePrefixes,
+    toPacket,
+    toWire,
+} from './lib/advertisement';
 import { bluetoothControllerUsers, claimBluetoothController, usedBySuffix } from './lib/used-resources';
 
 interface HciAdapterInfo {
@@ -176,36 +183,6 @@ async function listHciAdapters(timers: AdapterTimers): Promise<HciAdapterInfo[]>
         // ignore
     }
     return out;
-}
-
-function parsePrefixes(raw: string | undefined): string[] {
-    if (!raw) {
-        return [];
-    }
-    return raw
-        .split(',')
-        .map(p => p.trim().toLowerCase())
-        .filter(p => p.length > 0);
-}
-
-function matchesPrefix(name: string, prefixes: string[]): boolean {
-    if (!prefixes.length) {
-        return true;
-    }
-    if (!name) {
-        return false;
-    }
-    const lower = name.toLowerCase();
-    return prefixes.some(p => lower.startsWith(p));
-}
-
-function isEmptyFilter(f: BleFilter): boolean {
-    return (
-        !(f.macs && f.macs.length) &&
-        !(f.serviceUuids && f.serviceUuids.length) &&
-        !(f.namePrefixes && f.namePrefixes.length) &&
-        f.manufacturerId === undefined
-    );
 }
 
 class BleGatewayAdapter extends Adapter {
@@ -670,8 +647,9 @@ class BleGatewayAdapter extends Adapter {
             return;
         }
         const now = Date.now();
+        const wire = toWire(adv, now);
         for (const sub of this.subscriptions.values()) {
-            if (!this.matchFilter(sub.filter, adv)) {
+            if (!matchesFilter(sub.filter, wire)) {
                 continue;
             }
             if (sub.minIntervalMs > 0) {
@@ -681,70 +659,9 @@ class BleGatewayAdapter extends Adapter {
                 }
                 sub.lastSent.set(adv.address, now);
             }
-            this.deliver(sub, adv, now);
+            // Fire-and-forget push; no callback. The subscriber handles 'blePacket'.
+            this.sendTo(sub.subscriberId, 'blePacket', toPacket(sub.subscriptionId, wire));
         }
-    }
-
-    private matchFilter(f: BleFilter, adv: Advertisement): boolean {
-        if (f.macs && f.macs.length) {
-            if (!f.macs.includes(adv.address)) {
-                return false;
-            }
-        }
-        if (f.serviceUuids && f.serviceUuids.length) {
-            // Like noble's own scan filter: advertised service UUIDs and the
-            // UUIDs of service data both count (BTHome, Xiaomi, ... only send
-            // service data).
-            const advU = [...(adv.serviceUuids || []), ...(adv.serviceData || []).map(sd => sd.uuid)].map(
-                normalizeUuid,
-            );
-            const want = f.serviceUuids.map(normalizeUuid);
-            if (!want.some(w => advU.includes(w))) {
-                return false;
-            }
-        }
-        if (f.namePrefixes && f.namePrefixes.length) {
-            if (!matchesPrefix(adv.localName || '', f.namePrefixes)) {
-                return false;
-            }
-        }
-        if (f.manufacturerId !== undefined) {
-            const md = adv.manufacturerData;
-            if (!md || md.length < 2 || md.readUInt16LE(0) !== f.manufacturerId) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private deliver(sub: Subscription, adv: Advertisement, ts: number): void {
-        const packet: BlePacket = {
-            subscriptionId: sub.subscriptionId,
-            address: adv.address,
-            addressType: adv.addressType,
-            rssi: adv.rssi,
-            ts,
-        };
-        if (adv.connectable !== undefined) {
-            packet.connectable = adv.connectable;
-        }
-        if (adv.localName) {
-            packet.localName = adv.localName;
-        }
-        if (adv.txPowerLevel !== undefined) {
-            packet.txPowerLevel = adv.txPowerLevel;
-        }
-        if (adv.serviceUuids) {
-            packet.serviceUuids = adv.serviceUuids;
-        }
-        if (adv.manufacturerData) {
-            packet.manufacturerData = adv.manufacturerData.toString('hex');
-        }
-        if (adv.serviceData) {
-            packet.serviceData = adv.serviceData.map(sd => ({ uuid: sd.uuid, data: sd.data.toString('hex') }));
-        }
-        // Fire-and-forget push; no callback. The subscriber handles 'blePacket'.
-        this.sendTo(sub.subscriberId, 'blePacket', packet);
     }
 
     // ---- message router ---------------------------------------------------
@@ -903,14 +820,7 @@ class BleGatewayAdapter extends Adapter {
             return;
         }
         const subscriberId = this.subscriberIdFrom(obj.from);
-        const filter: BleFilter = msg.filter || {};
-        if (filter.macs) {
-            filter.macs = filter.macs.map(m => m.toLowerCase());
-        }
-        if (filter.namePrefixes) {
-            // matchesPrefix() compares with the lower-cased local name
-            filter.namePrefixes = filter.namePrefixes.map(p => String(p).toLowerCase());
-        }
+        const filter: BleFilter = normalizeFilter(msg.filter);
         if (isEmptyFilter(filter)) {
             this.log.warn(
                 `Subscription ${subscriberId}::${msg.subscriptionId} has an empty filter — receives ALL devices`,

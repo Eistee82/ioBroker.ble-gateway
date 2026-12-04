@@ -6,7 +6,7 @@ const scanner_1 = require("./lib/scanner");
 const hci_info_1 = require("./lib/hci-info");
 const gatt_proxy_1 = require("./lib/gatt-proxy");
 const noble_hci_patch_1 = require("./lib/noble-hci-patch");
-const uuid_1 = require("./lib/uuid");
+const advertisement_1 = require("./lib/advertisement");
 const used_resources_1 = require("./lib/used-resources");
 const MAC_RE = /^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$/i;
 const ALIVE_PREFIX = 'system.adapter.';
@@ -150,31 +150,6 @@ async function listHciAdapters(timers) {
         // ignore
     }
     return out;
-}
-function parsePrefixes(raw) {
-    if (!raw) {
-        return [];
-    }
-    return raw
-        .split(',')
-        .map(p => p.trim().toLowerCase())
-        .filter(p => p.length > 0);
-}
-function matchesPrefix(name, prefixes) {
-    if (!prefixes.length) {
-        return true;
-    }
-    if (!name) {
-        return false;
-    }
-    const lower = name.toLowerCase();
-    return prefixes.some(p => lower.startsWith(p));
-}
-function isEmptyFilter(f) {
-    return (!(f.macs && f.macs.length) &&
-        !(f.serviceUuids && f.serviceUuids.length) &&
-        !(f.namePrefixes && f.namePrefixes.length) &&
-        f.manufacturerId === undefined);
 }
 class BleGatewayAdapter extends adapter_core_1.Adapter {
     noble = null;
@@ -598,8 +573,9 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
             return;
         }
         const now = Date.now();
+        const wire = (0, advertisement_1.toWire)(adv, now);
         for (const sub of this.subscriptions.values()) {
-            if (!this.matchFilter(sub.filter, adv)) {
+            if (!(0, advertisement_1.matchesFilter)(sub.filter, wire)) {
                 continue;
             }
             if (sub.minIntervalMs > 0) {
@@ -609,66 +585,9 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
                 }
                 sub.lastSent.set(adv.address, now);
             }
-            this.deliver(sub, adv, now);
+            // Fire-and-forget push; no callback. The subscriber handles 'blePacket'.
+            this.sendTo(sub.subscriberId, 'blePacket', (0, advertisement_1.toPacket)(sub.subscriptionId, wire));
         }
-    }
-    matchFilter(f, adv) {
-        if (f.macs && f.macs.length) {
-            if (!f.macs.includes(adv.address)) {
-                return false;
-            }
-        }
-        if (f.serviceUuids && f.serviceUuids.length) {
-            // Like noble's own scan filter: advertised service UUIDs and the
-            // UUIDs of service data both count (BTHome, Xiaomi, ... only send
-            // service data).
-            const advU = [...(adv.serviceUuids || []), ...(adv.serviceData || []).map(sd => sd.uuid)].map(uuid_1.normalizeUuid);
-            const want = f.serviceUuids.map(uuid_1.normalizeUuid);
-            if (!want.some(w => advU.includes(w))) {
-                return false;
-            }
-        }
-        if (f.namePrefixes && f.namePrefixes.length) {
-            if (!matchesPrefix(adv.localName || '', f.namePrefixes)) {
-                return false;
-            }
-        }
-        if (f.manufacturerId !== undefined) {
-            const md = adv.manufacturerData;
-            if (!md || md.length < 2 || md.readUInt16LE(0) !== f.manufacturerId) {
-                return false;
-            }
-        }
-        return true;
-    }
-    deliver(sub, adv, ts) {
-        const packet = {
-            subscriptionId: sub.subscriptionId,
-            address: adv.address,
-            addressType: adv.addressType,
-            rssi: adv.rssi,
-            ts,
-        };
-        if (adv.connectable !== undefined) {
-            packet.connectable = adv.connectable;
-        }
-        if (adv.localName) {
-            packet.localName = adv.localName;
-        }
-        if (adv.txPowerLevel !== undefined) {
-            packet.txPowerLevel = adv.txPowerLevel;
-        }
-        if (adv.serviceUuids) {
-            packet.serviceUuids = adv.serviceUuids;
-        }
-        if (adv.manufacturerData) {
-            packet.manufacturerData = adv.manufacturerData.toString('hex');
-        }
-        if (adv.serviceData) {
-            packet.serviceData = adv.serviceData.map(sd => ({ uuid: sd.uuid, data: sd.data.toString('hex') }));
-        }
-        // Fire-and-forget push; no callback. The subscriber handles 'blePacket'.
-        this.sendTo(sub.subscriberId, 'blePacket', packet);
     }
     // ---- message router ---------------------------------------------------
     async onAdapterMessage(obj) {
@@ -816,15 +735,8 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
             return;
         }
         const subscriberId = this.subscriberIdFrom(obj.from);
-        const filter = msg.filter || {};
-        if (filter.macs) {
-            filter.macs = filter.macs.map(m => m.toLowerCase());
-        }
-        if (filter.namePrefixes) {
-            // matchesPrefix() compares with the lower-cased local name
-            filter.namePrefixes = filter.namePrefixes.map(p => String(p).toLowerCase());
-        }
-        if (isEmptyFilter(filter)) {
+        const filter = (0, advertisement_1.normalizeFilter)(msg.filter);
+        if ((0, advertisement_1.isEmptyFilter)(filter)) {
             this.log.warn(`Subscription ${subscriberId}::${msg.subscriptionId} has an empty filter — receives ALL devices`);
         }
         const minIntervalMs = Math.max(0, parseInt(msg.minIntervalMs, 10) || 0);
@@ -900,7 +812,7 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
         const ms = parseInt(msg.duration, 10) ||
             parseInt(this.config.scanDurationMs, 10) ||
             8000;
-        const prefixes = parsePrefixes(typeof msg.namePrefixes === 'string' ? msg.namePrefixes : undefined);
+        const prefixes = (0, advertisement_1.parsePrefixes)(typeof msg.namePrefixes === 'string' ? msg.namePrefixes : undefined);
         if (this.diag) {
             reply({ error: 'A diagnostic scan is already running' });
             return;
@@ -915,7 +827,7 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
             this.log.info(`Diagnostic scan on hci${this.currentHci} for ${ms} ms...`);
             await this.delay(ms);
             const list = [...diag.values()]
-                .filter(d => matchesPrefix(d.localName, prefixes))
+                .filter(d => (0, advertisement_1.matchesPrefix)(d.localName, prefixes))
                 .sort((a, b) => b.rssi - a.rssi);
             this.diag = null;
             // Stops only if no subscriber needs the scan — also covers the
