@@ -164,6 +164,31 @@ describe('adapter (main.ts) with a stub of js-controller', () => {
         });
     });
 
+    describe('a subscriber that dies while the gateway unloads', () => {
+        it('raises no unhandled rejection', async function () {
+            this.timeout(10000);
+            const rejections = [];
+            const onRejection = r => rejections.push(r);
+            process.on('unhandledRejection', onRejection);
+            try {
+                const res = await request(
+                    'subscribe',
+                    { subscriptionId: 's', filter: { macs: ['11:22:33:44:55:66'] } },
+                    'system.adapter.x.0',
+                );
+                expect(res.ok).to.equal(true);
+                await new Promise(resolve => adapter.options.unload(resolve));
+                // js-controller has closed its connection by now
+                adapter.failStates = true;
+                adapter.options.stateChange('system.adapter.x.0.alive', { val: false });
+                await sleep(200);
+                expect(rejections).to.deep.equal([]);
+            } finally {
+                process.removeListener('unhandledRejection', onRejection);
+            }
+        });
+    });
+
     describe('the alive watch of an owner without subscriptions', () => {
         it('stays while another connect of the owner is in flight', async function () {
             this.timeout(10000);

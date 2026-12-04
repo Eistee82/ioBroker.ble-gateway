@@ -248,13 +248,14 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
             .finally(finish);
     }
     onStateChange(id, state) {
-        if (!id.startsWith(ALIVE_PREFIX) || !id.endsWith(ALIVE_SUFFIX)) {
+        if (this.stopping || !id.startsWith(ALIVE_PREFIX) || !id.endsWith(ALIVE_SUFFIX)) {
+            // While unloading, js-controller closes its connections: nothing can be written or dropped any more.
             return;
         }
         const clientId = id.slice(ALIVE_PREFIX.length, id.length - ALIVE_SUFFIX.length);
         // alive removed (null) or turned false → the client is gone.
         if (!state || state.val === false) {
-            void this.dropClient(clientId);
+            this.dropClient(clientId).catch(e => this.log.debug(`Dropping ${clientId} failed: ${errorText(e)}`));
         }
     }
     // info.connection: the radio process is ready and the controller is on.

@@ -272,13 +272,14 @@ class BleGatewayAdapter extends Adapter {
     }
 
     private onStateChange(id: string, state: ioBroker.State | null | undefined): void {
-        if (!id.startsWith(ALIVE_PREFIX) || !id.endsWith(ALIVE_SUFFIX)) {
+        if (this.stopping || !id.startsWith(ALIVE_PREFIX) || !id.endsWith(ALIVE_SUFFIX)) {
+            // While unloading, js-controller closes its connections: nothing can be written or dropped any more.
             return;
         }
         const clientId = id.slice(ALIVE_PREFIX.length, id.length - ALIVE_SUFFIX.length);
         // alive removed (null) or turned false → the client is gone.
         if (!state || state.val === false) {
-            void this.dropClient(clientId);
+            this.dropClient(clientId).catch(e => this.log.debug(`Dropping ${clientId} failed: ${errorText(e)}`));
         }
     }
 
