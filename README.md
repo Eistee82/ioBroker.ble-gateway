@@ -292,7 +292,7 @@ service UUID as plain string, like before.
    ### **WORK IN PROGRESS**
 -->
 ### 0.3.0-alpha.1 (2026-12-05)
-* The radio process restarts at once when the Bluetooth controller is back after a power loss, instead of waiting up to 5 minutes (noble cannot reopen the controller inside the same process)
+* The radio process restarts promptly (after the normal restart wait) when the Bluetooth controller is back after a power loss, instead of waiting up to 5 minutes (noble cannot reopen the controller inside the same process)
 
 ### 0.3.0-alpha.0 (2026-12-04)
 * The BLE radio (noble, scan and GATT) runs in its own child process. The adapter watches a heartbeat (1 s), kills the process after 10 s without it and restarts it after 1, 2, 5, 10, 30 and 60 s instead of freezing. `getStatus` reports `radio`

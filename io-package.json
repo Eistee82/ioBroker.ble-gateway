@@ -4,17 +4,17 @@
     "version": "0.3.0-alpha.1",
     "news": {
       "0.3.0-alpha.1": {
-        "en": "The radio process restarts at once when the Bluetooth controller is back after a power loss, instead of waiting up to 5 minutes",
-        "de": "Der Funk-Prozess startet sofort neu, wenn der Bluetooth-Controller nach einem Stromverlust zurückkommt, statt bis zu 5 Minuten zu warten",
-        "ru": "Радиопроцесс перезапускается сразу, когда Bluetooth-контроллер возвращается после потери питания, вместо ожидания до 5 минут",
-        "pt": "O processo de rádio reinicia de imediato quando o controlador Bluetooth volta após uma perda de energia, em vez de esperar até 5 minutos",
-        "nl": "Het radioproces start meteen opnieuw wanneer de Bluetooth-controller terug is na een stroomuitval, in plaats van tot 5 minuten te wachten",
-        "fr": "Le processus radio redémarre aussitôt lorsque le contrôleur Bluetooth revient après une perte d'alimentation, au lieu d'attendre jusqu'à 5 minutes",
-        "it": "Il processo radio si riavvia subito quando il controller Bluetooth torna dopo una perdita di alimentazione, invece di attendere fino a 5 minuti",
-        "es": "El proceso de radio se reinicia de inmediato cuando el controlador Bluetooth vuelve tras una pérdida de alimentación, en lugar de esperar hasta 5 minutos",
-        "pl": "Proces radia uruchamia się ponownie od razu, gdy kontroler Bluetooth wraca po utracie zasilania, zamiast czekać do 5 minut",
-        "uk": "Радіопроцес перезапускається одразу, коли Bluetooth-контролер повертається після втрати живлення, замість очікування до 5 хвилин",
-        "zh-cn": "蓝牙控制器在断电后恢复时，无线进程会立即重启，而不必等待最多 5 分钟"
+        "en": "The radio process restarts promptly (after the normal restart wait) when the Bluetooth controller is back after a power loss, instead of waiting up to 5 minutes",
+        "de": "Der Funk-Prozess startet zügig neu (nach der normalen Wartezeit), wenn der Bluetooth-Controller nach einem Stromverlust zurückkommt, statt bis zu 5 Minuten zu warten",
+        "ru": "Радиопроцесс быстро перезапускается (после обычной паузы перед перезапуском), когда Bluetooth-контроллер возвращается после потери питания, вместо ожидания до 5 минут",
+        "pt": "O processo de rádio reinicia rapidamente (após a espera normal de reinício) quando o controlador Bluetooth volta após uma perda de energia, em vez de esperar até 5 minutos",
+        "nl": "Het radioproces start snel opnieuw (na de normale wachttijd voor een herstart) wanneer de Bluetooth-controller terug is na een stroomuitval, in plaats van tot 5 minuten te wachten",
+        "fr": "Le processus radio redémarre rapidement (après l'attente normale de redémarrage) lorsque le contrôleur Bluetooth revient après une perte d'alimentation, au lieu d'attendre jusqu'à 5 minutes",
+        "it": "Il processo radio si riavvia rapidamente (dopo la normale attesa di riavvio) quando il controller Bluetooth torna dopo una perdita di alimentazione, invece di attendere fino a 5 minuti",
+        "es": "El proceso de radio se reinicia rápidamente (tras la espera normal de reinicio) cuando el controlador Bluetooth vuelve tras una pérdida de alimentación, en lugar de esperar hasta 5 minutos",
+        "pl": "Proces radia szybko uruchamia się ponownie (po zwykłym czasie oczekiwania na restart), gdy kontroler Bluetooth wraca po utracie zasilania, zamiast czekać do 5 minut",
+        "uk": "Радіопроцес швидко перезапускається (після звичайної паузи перед перезапуском), коли Bluetooth-контролер повертається після втрати живлення, замість очікування до 5 хвилин",
+        "zh-cn": "蓝牙控制器在断电后恢复时，无线进程会在正常的重启等待后迅速重启，而不必等待最多 5 分钟"
       },
       "0.3.0-alpha.0": {
         "en": "The BLE radio (noble, scan and GATT) runs in its own child process. The adapter watches a heartbeat (every 1 s), kills the process after 10 s without it and restarts it after 1, 2, 5, 10, 30 and 60 s, instead of freezing\nErrors carry a `code` (and `hciStatus`, `attError`, `rssi`, `rssiAgeMs` where known); the error texts are unchanged. `getStatus` reports `radio`\nSubscriptions are kept across a restart of the radio process; a GATT operation that times out closes the link\nLinux only (macOS was never supported)\nReplies that arrive after their request was given up are ignored, so two adapters can no longer bounce a message back and forth forever",
