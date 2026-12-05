@@ -61,6 +61,7 @@ freezes the adapter or js-controller. This also holds in compact mode.
   adapter process ends, whatever the reason, it kills the radio process in its exit
   handler, and a healthy radio process also ends when its IPC channel closes.
 - The radio process has a limited V8 heap (128 MB).
+- When the controller comes back after a power loss, the radio process restarts at once, because noble cannot reopen the controller inside the same process.
 - `info.connection` is true while the radio process is ready and the controller
   is on.
 
@@ -290,6 +291,9 @@ service UUID as plain string, like before.
    Placeholder for the next version (at the beginning of the line):
    ### **WORK IN PROGRESS**
 -->
+### 0.3.0-alpha.1 (2026-12-05)
+* The radio process restarts at once when the Bluetooth controller is back after a power loss, instead of waiting up to 5 minutes (noble cannot reopen the controller inside the same process)
+
 ### 0.3.0-alpha.0 (2026-12-04)
 * The BLE radio (noble, scan and GATT) runs in its own child process. The adapter watches a heartbeat (1 s), kills the process after 10 s without it and restarts it after 1, 2, 5, 10, 30 and 60 s instead of freezing. `getStatus` reports `radio`
 * Errors carry a `code` (`INVALID_ARGUMENT`, `DEVICE_NOT_SEEN`, `NOT_FOUND`, `BUSY`, `LINK_FAILED`, `TIMEOUT`, `ATT_ERROR`, `RADIO_RESTART`, `RADIO_UNAVAILABLE`, `INTERNAL`) and, where known, `hciStatus`, `attError`, `rssi` and `rssiAgeMs`; the error texts are unchanged. The client helper passes them on
