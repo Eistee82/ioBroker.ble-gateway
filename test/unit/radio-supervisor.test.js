@@ -542,6 +542,30 @@ describe('RadioSupervisor', () => {
         await waitFor(() => children.length === 2, 500, 'second child');
     });
 
+    it('a fail message while stopping or after stop starts no new child', async () => {
+        const sup = setup();
+        const child = await ready(sup);
+        const stopping = sup.stop();
+        child.msg({ t: 'fail', reason: 'late' });
+        await stopping;
+        child.msg({ t: 'fail', reason: 'later' });
+        await sleep(150);
+        expect(children).to.have.length(1);
+        expect(sup.status().restarts).to.equal(0);
+    });
+
+    it('a fail message of a child that is no longer the current one is ignored', async () => {
+        const sup = setup();
+        const old = await ready(sup);
+        old.msg({ t: 'fail', reason: 'first' });
+        await waitFor(() => children.length === 2, 500, 'second child');
+        await waitFor(() => sup.isReady(), 500, 'ready again');
+        old.msg({ t: 'fail', reason: 'from the old one' });
+        await sleep(150);
+        expect(children).to.have.length(2);
+        expect(sup.status().restarts).to.equal(1);
+    });
+
     describe('a worker that never becomes ready', () => {
         const STARTUP = { startupTimeoutMs: 100, offStartupTimeoutMs: 300 };
 

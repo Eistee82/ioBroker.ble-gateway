@@ -5,6 +5,7 @@
 // second and exits when the adapter goes away.
 Object.defineProperty(exports, "__esModule", { value: true });
 const noble_hci_patch_1 = require("./noble-hci-patch");
+const noble_power_patch_1 = require("./noble-power-patch");
 const radio_protocol_1 = require("./radio-protocol");
 const radio_engine_1 = require("./radio-engine");
 const ipc_send_1 = require("./ipc-send");
@@ -59,12 +60,12 @@ function loadNoble(hciId) {
         return require(testModule).withBindings('hci', { deviceId: hciId });
     }
     const nobleModule = require('@stoprocent/noble');
-    patchNoble();
+    patchNoble(hciId);
     // `deviceId` reaches noble's HCI layer directly (the environment variable is only its fallback).
     return nobleModule.withBindings('hci', { deviceId: hciId });
 }
 // MTU and ATT error fixes in noble's HCI GATT client (see noble-hci-patch.ts).
-function patchNoble() {
+function patchNoble(hciId) {
     try {
         const gattModule = require('@stoprocent/noble/lib/hci-socket/gatt.js');
         const gattClass = typeof gattModule === 'function' ? gattModule : gattModule?.Gatt;
@@ -74,6 +75,19 @@ function patchNoble() {
     }
     catch (e) {
         log('warn', `Cannot patch noble's GATT client: ${e.message}`);
+    }
+    // After a power loss noble cannot reopen the controller in this process (see noble-power-patch.ts).
+    const unknown = () => log('warn', "Unknown noble version: after a power loss of the controller the radio process restarts only through the supervisor's timeouts");
+    try {
+        const hciModule = require('@stoprocent/noble/lib/hci-socket/hci.js');
+        const hciClass = typeof hciModule === 'function' ? hciModule : hciModule?.Hci;
+        const back = (0, noble_power_patch_1.createControllerBackHandler)(send, hciId, () => shuttingDown);
+        if (!(0, noble_power_patch_1.applyNoblePowerPatch)(hciClass?.prototype, back)) {
+            unknown();
+        }
+    }
+    catch {
+        unknown();
     }
 }
 function init(msg) {
