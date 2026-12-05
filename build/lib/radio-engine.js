@@ -549,7 +549,9 @@ class RadioEngine {
             }
         }
         const full = bindingsOk && gapOk;
-        const busy = new Set(this.gatt.list().map(c => c.address));
+        // A connect that waits for its turn (one at a time, with the scan paused) is in use too,
+        // although noble's state of the peripheral still says 'disconnected'.
+        const busy = this.gatt.busyAddresses();
         const queued = new Set();
         if (bindingsOk) {
             for (const entry of bindings._connectionQueue) {
@@ -568,15 +570,17 @@ class RadioEngine {
                 continue;
             }
             const address = peripheral?.address;
+            // the gateway keys its own tables with lower-case addresses
+            const key = typeof address === 'string' ? address.toLowerCase() : undefined;
             const state = peripheral?.state;
             if (state === 'connecting' ||
                 state === 'connected' ||
                 state === 'disconnecting' ||
                 queued.has(id) ||
-                (typeof address === 'string' &&
-                    (busy.has(address) ||
-                        this.finders.has(address) ||
-                        now - (this.devices.get(address)?.lastSeen ?? 0) < this.freshMs))) {
+                (key !== undefined &&
+                    (busy.has(key) ||
+                        this.finders.has(key) ||
+                        now - (this.devices.get(key)?.lastSeen ?? 0) < this.freshMs))) {
                 continue;
             }
             known.delete(id);

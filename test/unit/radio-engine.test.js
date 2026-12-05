@@ -301,6 +301,27 @@ describe('RadioEngine', () => {
             );
         });
 
+        it('a device stays while a gattConnect to it is in progress, even if noble still says disconnected', async () => {
+            const ctx = setup(FORGET);
+            const { noble, call } = ctx;
+            await call('setFilters', OWNER, { filters: [{ macs: [DEV1] }] });
+            const p = noble.advertise({ address: DEV1 });
+            // the connect is under way, but noble's state of the peripheral has not changed yet
+            // (as while the connect waits for its turn or for the scan pause)
+            let fail;
+            p.connectAsync = () => new Promise((_resolve, reject) => (fail = reject));
+            const connecting = call('gattConnect', OWNER, { address: DEV1, discoverTimeoutMs: 500, connectTimeoutMs: 5000 });
+            await waitFor(() => typeof fail === 'function', 1000, 'connect started');
+            expect(p.state).to.equal('disconnected');
+            await sleep(400);
+            expect(entries(noble, DEV1)).to.equal(10);
+            expect(forgotLines(ctx)).to.deep.equal([]);
+            // the connect ends: the device goes, because it stays silent
+            fail(new Error('connect failed'));
+            expect((await connecting).error).to.be.an('object');
+            await waitFor(() => entries(noble, DEV1) === 0, 1500, 'forgotten after the connect ended');
+        });
+
         it('a device that advertises again gets a new peripheral, and a connect to it works', async () => {
             const { noble, call } = setup(FORGET);
             await call('setFilters', OWNER, { filters: [{ macs: [DEV1] }] });

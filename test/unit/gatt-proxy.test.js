@@ -106,6 +106,37 @@ describe('GATT proxy', () => {
         await proxy.disconnectAll();
     });
 
+    describe('busy addresses', () => {
+        it('holds the address while a connect is in progress and while the connection is open', async () => {
+            expect([...proxy.busyAddresses()]).to.deep.equal([]);
+            let finish;
+            peripheral.connectAsync = () =>
+                new Promise(resolve => {
+                    finish = () => {
+                        peripheral.state = 'connected';
+                        resolve();
+                    };
+                });
+            const connecting = proxy.connect(OWNER, { address: ADDRESS });
+            await new Promise(resolve => setTimeout(resolve, 20));
+            expect(typeof finish).to.equal('function');
+            expect([...proxy.busyAddresses()]).to.deep.equal([ADDRESS]);
+            finish();
+            const { connectionId } = await connecting;
+            expect([...proxy.busyAddresses()]).to.deep.equal([ADDRESS]);
+            await proxy.disconnect(OWNER, connectionId);
+            expect([...proxy.busyAddresses()]).to.deep.equal([]);
+        });
+
+        it('lets the address go when the connect fails', async () => {
+            peripheral.connectAsync = async () => {
+                throw new Error('connect failed');
+            };
+            expect(await rejection(proxy.connect(OWNER, { address: ADDRESS }))).to.be.an('error');
+            expect([...proxy.busyAddresses()]).to.deep.equal([]);
+        });
+    });
+
     describe('a link that is lost during the service discovery', () => {
         it('answers at once and sends no disconnect for a link that is gone', async () => {
             // noble has set the state and forgotten the connection handle, so a disconnect would hang

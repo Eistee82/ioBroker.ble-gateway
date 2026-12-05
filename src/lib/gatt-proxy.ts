@@ -187,6 +187,15 @@ export class GattProxy {
         }));
     }
 
+    /** Addresses of open connections and of connects in progress, including those still waiting for their turn. */
+    public busyAddresses(): Set<string> {
+        const busy = new Set<string>(this.connecting);
+        for (const c of this.connections.values()) {
+            busy.add(c.address);
+        }
+        return busy;
+    }
+
     public async connect(owner: string, payload: GattConnectPayload): Promise<GattConnectResult> {
         const address = String(payload?.address || '')
             .trim()

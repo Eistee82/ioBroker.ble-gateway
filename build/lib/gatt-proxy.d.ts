@@ -59,6 +59,8 @@ export declare class GattProxy {
     get size(): number;
     hasOwner(owner: string): boolean;
     list(): GattConnectionInfo[];
+    /** Addresses of open connections and of connects in progress, including those still waiting for their turn. */
+    busyAddresses(): Set<string>;
     connect(owner: string, payload: GattConnectPayload): Promise<GattConnectResult>;
     private withRssi;
     private connectChecked;
