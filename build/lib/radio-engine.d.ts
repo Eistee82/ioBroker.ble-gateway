@@ -8,6 +8,8 @@ export interface EngineOptions {
     debug: boolean;
     /** Cache freshness, interval of the housekeeping tick (cache pruning, silence check). */
     peripheralFreshMs?: number;
+    /** A device noble has not seen for this long (and that is not in use) is dropped from noble's tables. */
+    nobleForgetMs?: number;
     /** A scan without advertisements for this long is restarted, then reported as failed. */
     silenceMs?: number;
     /** Interval of the advertisement bundles. */
@@ -35,6 +37,7 @@ export declare class RadioEngine {
     private readonly timers;
     private readonly debug;
     private readonly freshMs;
+    private readonly forgetMs;
     private readonly silenceMs;
     private readonly adBatchMs;
     private readonly shutdownWaitMs;
@@ -47,6 +50,8 @@ export declare class RadioEngine {
     private filters;
     private readonly devices;
     private readonly finders;
+    private readonly nobleSeen;
+    private nobleWarned;
     private diag;
     private diagTimer;
     private diagAbort;
@@ -92,6 +97,7 @@ export declare class RadioEngine {
     private nobleKnows;
     private findPeripheral;
     private tick;
+    private forgetNobleDevices;
     private checkSilence;
     private failSilence;
 }

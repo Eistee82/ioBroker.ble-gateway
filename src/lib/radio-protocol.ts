@@ -100,5 +100,7 @@ export const UNLOAD_KILL_MS = 3000;
 export const WORKER_MAX_OLD_SPACE_MB = 128;
 /** A device seen this recently is taken from the cache instead of scanning for it; the cache is pruned at this interval. */
 export const PERIPHERAL_FRESH_MS = 30000;
+/** A device that noble has not seen for this long (and that is not in use) is dropped from noble's internal tables. */
+export const NOBLE_FORGET_MS = 600000;
 /** A scan without any advertisement for this long is restarted. */
 export const SCAN_SILENCE_MS = 60000;

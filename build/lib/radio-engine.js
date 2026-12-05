@@ -24,6 +24,7 @@ const LOG_THROTTLE_MS = 60000;
 // More than this in one 100 ms bundle cannot come from a controller; it only happens when this process stalls.
 const MAX_PENDING_ADS = 2000;
 const DEFAULT_SHUTDOWN_WAIT_MS = 2000;
+const isPlainObject = (v) => Object.prototype.toString.call(v) === '[object Object]';
 const errorText = (e) => (e instanceof Error ? e.message : String(e));
 class RadioEngine {
     noble;
@@ -31,6 +32,7 @@ class RadioEngine {
     timers;
     debug;
     freshMs;
+    forgetMs;
     silenceMs;
     adBatchMs;
     shutdownWaitMs;
@@ -52,6 +54,9 @@ class RadioEngine {
     filters = [];
     devices = new Map();
     finders = new Map();
+    // When noble last reported each of its peripherals (by peripheral id), for forgetNobleDevices().
+    nobleSeen = new Map();
+    nobleWarned = false;
     diag = null;
     // The running diagnostic scan: its wait timer and the way to end that wait early (shutdown).
     diagTimer;
@@ -78,6 +83,7 @@ class RadioEngine {
         this.timers = options.timers;
         this.debug = options.debug;
         this.freshMs = options.peripheralFreshMs ?? radio_protocol_1.PERIPHERAL_FRESH_MS;
+        this.forgetMs = options.nobleForgetMs ?? radio_protocol_1.NOBLE_FORGET_MS;
         this.silenceMs = options.silenceMs ?? radio_protocol_1.SCAN_SILENCE_MS;
         this.adBatchMs = options.adBatchMs ?? radio_protocol_1.AD_BATCH_MS;
         this.shutdownWaitMs = options.shutdownWaitMs ?? DEFAULT_SHUTDOWN_WAIT_MS;
@@ -351,6 +357,9 @@ class RadioEngine {
         this.sawAdvertisement = true;
         this.runRestarted = false;
         if (peripheral) {
+            if (typeof peripheral.id === 'string') {
+                this.nobleSeen.set(peripheral.id, Date.now());
+            }
             this.devices.set(adv.address, { peripheral, lastSeen: Date.now(), rssi: adv.rssi });
             const waiting = this.finders.get(adv.address);
             if (waiting) {
@@ -478,12 +487,118 @@ class RadioEngine {
                     this.devices.delete(address);
                 }
             }
+            this.forgetNobleDevices();
+        }
+        catch (e) {
+            this.log.debug(`Forgetting devices failed: ${errorText(e)}`);
+        }
+        try {
             this.checkSilence();
         }
         catch (e) {
             this.log.debug(`Housekeeping failed: ${errorText(e)}`);
         }
         this.tickTimer = this.timers.setTimeout(() => this.tick(), this.freshMs);
+    }
+    // noble keeps data for every address it ever saw (random addresses rotate), so its tables grow
+    // without end. Drop the devices it has not reported for forgetMs and that nothing uses. The
+    // tables are noble internals: they are checked first and left alone if they look different.
+    forgetNobleDevices() {
+        const noble = this.noble;
+        const missing = [];
+        const nobleOk = noble?._peripherals instanceof Map &&
+            noble._discoveredPeripherals instanceof Set &&
+            isPlainObject(noble._services) &&
+            isPlainObject(noble._characteristics) &&
+            isPlainObject(noble._descriptors);
+        if (!nobleOk) {
+            missing.push('noble tables');
+        }
+        const bindings = noble?._bindings;
+        const bindingsOk = !!bindings &&
+            isPlainObject(bindings._addresses) &&
+            isPlainObject(bindings._addresseTypes) &&
+            isPlainObject(bindings._connectable) &&
+            isPlainObject(bindings.scannable) &&
+            Array.isArray(bindings._connectionQueue);
+        if (!bindingsOk) {
+            missing.push('bindings tables');
+        }
+        const gap = bindings?._gap;
+        const gapOk = isPlainObject(gap) && isPlainObject(gap._discoveries);
+        if (!gapOk) {
+            missing.push('gap table');
+        }
+        if (missing.length && !this.nobleWarned) {
+            this.nobleWarned = true;
+            this.log.warn(`Unknown noble version: devices that were seen once stay in memory (${missing.join(', ')} not as expected)`);
+        }
+        if (!nobleOk) {
+            return;
+        }
+        const now = Date.now();
+        const known = noble._peripherals;
+        for (const id of this.nobleSeen.keys()) {
+            if (!known.has(id)) {
+                this.nobleSeen.delete(id);
+            }
+        }
+        for (const id of known.keys()) {
+            if (!this.nobleSeen.has(id)) {
+                this.nobleSeen.set(id, now);
+            }
+        }
+        const full = bindingsOk && gapOk;
+        const busy = new Set(this.gatt.list().map(c => c.address));
+        const queued = new Set();
+        if (bindingsOk) {
+            for (const entry of bindings._connectionQueue) {
+                if (entry && typeof entry.id === 'string') {
+                    queued.add(entry.id);
+                }
+            }
+            if (typeof bindings._pendingConnectionUuid === 'string') {
+                queued.add(bindings._pendingConnectionUuid);
+            }
+        }
+        let forgotten = 0;
+        for (const [id, peripheral] of [...known]) {
+            const seen = this.nobleSeen.get(id) ?? now;
+            if (now - seen < this.forgetMs) {
+                continue;
+            }
+            const address = peripheral?.address;
+            const state = peripheral?.state;
+            if (state === 'connecting' ||
+                state === 'connected' ||
+                state === 'disconnecting' ||
+                queued.has(id) ||
+                (typeof address === 'string' &&
+                    (busy.has(address) ||
+                        this.finders.has(address) ||
+                        now - (this.devices.get(address)?.lastSeen ?? 0) < this.freshMs))) {
+                continue;
+            }
+            known.delete(id);
+            noble._discoveredPeripherals.delete(id);
+            delete noble._services[id];
+            delete noble._characteristics[id];
+            delete noble._descriptors[id];
+            if (full) {
+                delete bindings._addresses[id];
+                delete bindings._addresseTypes[id];
+                delete bindings._connectable[id];
+                delete bindings.scannable[id];
+                if (typeof address === 'string') {
+                    delete gap._discoveries[address];
+                }
+            }
+            this.nobleSeen.delete(id);
+            forgotten++;
+        }
+        if (forgotten) {
+            this.log.debug(`Forgot ${forgotten} devices that noble had not seen for 10 min (${known.size} left)`);
+        }
     }
     // The controller can refuse "scan enable" while noble believes it scans, or
     // the stack keeps stopping a scan that is wanted: then nothing arrives for

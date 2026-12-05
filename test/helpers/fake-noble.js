@@ -91,6 +91,22 @@ class FakeNoble extends EventEmitter {
         };
         this.scanning = false;
         this.peripherals = new Map();
+        // The per-device tables of noble 2.8 (noble.js, hci-socket/bindings.js, hci-socket/gap.js),
+        // filled by advertise() the way noble fills them.
+        this._peripherals = new Map();
+        this._discoveredPeripherals = new Set();
+        this._services = {};
+        this._characteristics = {};
+        this._descriptors = {};
+        this._bindings = {
+            _addresses: {},
+            _addresseTypes: {},
+            _connectable: {},
+            scannable: {},
+            _pendingConnectionUuid: null,
+            _connectionQueue: [],
+            _gap: { _discoveries: {} },
+        };
         this.timer = null;
         if (options.autoAdvertise) {
             this.timer = setInterval(() => {
@@ -120,9 +136,17 @@ class FakeNoble extends EventEmitter {
     advertise(fields = {}) {
         const address = String(fields.address || AUTO_ADDRESS).toLowerCase();
         let p = this.peripherals.get(address);
+        // Like noble: a device it no longer has gets a new peripheral object.
+        if (p && this._peripherals.get(p.id) !== p) {
+            p = undefined;
+        }
         if (!p) {
             p = makePeripheral({ ...fields, address });
             this.peripherals.set(address, p);
+            this._peripherals.set(p.id, p);
+            this._services[p.id] = {};
+            this._characteristics[p.id] = {};
+            this._descriptors[p.id] = {};
         } else {
             if (typeof fields.rssi === 'number') {
                 p.rssi = fields.rssi;
@@ -131,6 +155,13 @@ class FakeNoble extends EventEmitter {
                 p.advertisement.localName = fields.localName;
             }
         }
+        this._discoveredPeripherals.add(p.id);
+        const b = this._bindings;
+        b._addresses[p.id] = address;
+        b._addresseTypes[p.id] = p.addressType;
+        b._connectable[p.id] = p.connectable;
+        b.scannable[p.id] = false;
+        b._gap._discoveries[address] = { address, rssi: p.rssi, advertisement: p.advertisement };
         this.emit('discover', p);
         return p;
     }

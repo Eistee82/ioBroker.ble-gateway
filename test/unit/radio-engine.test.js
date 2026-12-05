@@ -52,6 +52,7 @@ describe('radio protocol', () => {
         expect(protocol.UNLOAD_KILL_MS).to.equal(3000);
         expect(protocol.WORKER_MAX_OLD_SPACE_MB).to.equal(128);
         expect(protocol.PERIPHERAL_FRESH_MS).to.equal(30000);
+        expect(protocol.NOBLE_FORGET_MS).to.equal(600000);
         expect(protocol.SCAN_SILENCE_MS).to.equal(60000);
     });
 });
@@ -207,6 +208,203 @@ describe('RadioEngine', () => {
             noble.advertise({ address: DEV1 });
             const ok = await call('gattConnect', OWNER, { address: DEV1, discoverTimeoutMs: 50 });
             expect(ok.result.connectionId).to.be.a('string');
+        });
+    });
+
+    describe('forgetting devices in the tables of noble', () => {
+        const FORGET = { nobleForgetMs: 120, peripheralFreshMs: 20 };
+        const TABLES = ['_services', '_characteristics', '_descriptors'];
+        const BINDING_TABLES = ['_addresses', '_addresseTypes', '_connectable', 'scannable'];
+        const DEV3 = 'aa:bb:cc:dd:ee:03';
+        const idOf = address => address.replace(/:/g, '');
+
+        // How many of the ten per-device tables of noble hold the device.
+        function entries(noble, address) {
+            const id = idOf(address);
+            let n = noble._peripherals.has(id) ? 1 : 0;
+            n += noble._discoveredPeripherals.has(id) ? 1 : 0;
+            n += TABLES.filter(t => id in noble[t]).length;
+            n += BINDING_TABLES.filter(t => id in noble._bindings[t]).length;
+            n += address in noble._bindings._gap._discoveries ? 1 : 0;
+            return n;
+        }
+        const forgotLines = ctx => ctx.of('log').filter(m => m.level === 'debug' && /^Forgot \d+ devices/.test(m.msg));
+        const warnLines = ctx => ctx.of('log').filter(m => m.level === 'warn' && /Unknown noble version/.test(m.msg));
+
+        it('a silent device disappears from all ten tables, a device that keeps advertising stays', async () => {
+            const ctx = setup(FORGET);
+            const { noble } = ctx;
+            await ctx.call('setFilters', OWNER, { filters: [{ macs: [DEV2] }] });
+            noble.advertise({ address: DEV1 });
+            noble.advertise({ address: DEV2 });
+            expect(entries(noble, DEV1)).to.equal(10);
+            const keep = setInterval(() => noble.advertise({ address: DEV2 }), 10);
+            try {
+                await waitFor(() => entries(noble, DEV1) === 0, 1500, 'DEV1 forgotten');
+                expect(entries(noble, DEV2)).to.equal(10);
+                expect(ctx.engine.nobleSeen.has(idOf(DEV1))).to.equal(false);
+                expect(ctx.engine.nobleSeen.has(idOf(DEV2))).to.equal(true);
+                const lines = forgotLines(ctx);
+                expect(lines).to.have.length(1);
+                expect(lines[0].msg).to.equal('Forgot 1 devices that noble had not seen for 10 min (1 left)');
+                expect(warnLines(ctx)).to.deep.equal([]);
+            } finally {
+                clearInterval(keep);
+            }
+        });
+
+        it('a device in use stays: connecting, connected or disconnecting; disconnected and error go', async () => {
+            const { noble } = setup(FORGET);
+            const states = { [DEV1]: 'connecting', [DEV2]: 'connected', [DEV3]: 'disconnecting' };
+            const gone = { 'aa:bb:cc:dd:ee:04': 'disconnected', 'aa:bb:cc:dd:ee:05': 'error' };
+            for (const [address, state] of Object.entries({ ...states, ...gone })) {
+                noble.advertise({ address }).state = state;
+            }
+            await waitFor(() => Object.keys(gone).every(a => entries(noble, a) === 0), 1500, 'idle devices forgotten');
+            await sleep(100);
+            for (const address of Object.keys(states)) {
+                expect(entries(noble, address), address).to.equal(10);
+            }
+        });
+
+        it('a device stays while it is the pending connection, queued, connected in the proxy or awaited', async () => {
+            const ctx = setup(FORGET);
+            const { noble, call } = ctx;
+            const pending = noble.advertise({ address: DEV1 });
+            const queued = noble.advertise({ address: DEV2 });
+            noble._bindings._pendingConnectionUuid = pending.id;
+            noble._bindings._connectionQueue.push({ id: queued.id, address: DEV2, addressType: 'public', params: {} });
+            // connected through the proxy while noble's own state says nothing about it
+            await call('setFilters', OWNER, { filters: [{ macs: [DEV3] }] });
+            const linked = noble.advertise({ address: DEV3 });
+            const conn = await call('gattConnect', OWNER, { address: DEV3, discoverTimeoutMs: 500 });
+            expect(conn.result.connectionId).to.be.a('string');
+            linked.state = 'disconnected';
+            // awaited: advertised once, stale in the cache, a gattConnect now scans for it
+            const awaited = noble.advertise({ address: 'aa:bb:cc:dd:ee:04' });
+            await sleep(60);
+            const waiting = call('gattConnect', OWNER, { address: 'aa:bb:cc:dd:ee:04', discoverTimeoutMs: 500 });
+            await sleep(300);
+            for (const address of [DEV1, DEV2, DEV3, 'aa:bb:cc:dd:ee:04']) {
+                expect(entries(noble, address), address).to.equal(10);
+            }
+            expect((await waiting).error.code).to.equal('DEVICE_NOT_SEEN');
+            expect(awaited.connectCalls).to.equal(0);
+            // all of it ends: they go, because they stay silent
+            noble._bindings._pendingConnectionUuid = null;
+            noble._bindings._connectionQueue.length = 0;
+            await call('gattDisconnect', OWNER, { connectionId: conn.result.connectionId });
+            await waitFor(
+                () => [DEV1, DEV2, DEV3, 'aa:bb:cc:dd:ee:04'].every(a => entries(noble, a) === 0),
+                1500,
+                'all forgotten',
+            );
+        });
+
+        it('a device that advertises again gets a new peripheral, and a connect to it works', async () => {
+            const { noble, call } = setup(FORGET);
+            await call('setFilters', OWNER, { filters: [{ macs: [DEV1] }] });
+            const old = noble.advertise({ address: DEV1 });
+            await waitFor(() => entries(noble, DEV1) === 0, 1500, 'forgotten');
+            const fresh = noble.advertise({ address: DEV1 });
+            expect(fresh).to.not.equal(old);
+            expect(entries(noble, DEV1)).to.equal(10);
+            const res = await call('gattConnect', OWNER, { address: DEV1, discoverTimeoutMs: 500 });
+            expect(res.result.connectionId).to.be.a('string');
+            expect(fresh.connectCalls).to.equal(1);
+            expect(old.connectCalls).to.equal(0);
+        });
+
+        it('wrong shapes: nothing is deleted and there is exactly one warning', async () => {
+            const ctx = setup(FORGET);
+            const { noble } = ctx;
+            noble.advertise({ address: DEV1 });
+            const table = noble._peripherals;
+            noble._peripherals = { [idOf(DEV1)]: noble.peripherals.get(DEV1) };
+            await sleep(500);
+            expect(idOf(DEV1) in noble._peripherals).to.equal(true);
+            expect(noble._services).to.have.property(idOf(DEV1));
+            expect(noble._bindings._addresses).to.have.property(idOf(DEV1));
+            expect(warnLines(ctx)).to.have.length(1);
+            expect(warnLines(ctx)[0].msg).to.contain('noble tables');
+            expect(forgotLines(ctx)).to.deep.equal([]);
+            noble._peripherals = table;
+        });
+
+        it('without the gap table only the noble tables are forgotten, with one warning', async () => {
+            const ctx = setup(FORGET);
+            const { noble } = ctx;
+            noble.advertise({ address: DEV1 });
+            noble._bindings._gap = null;
+            await waitFor(() => !noble._peripherals.has(idOf(DEV1)), 1500, 'noble tables pruned');
+            await sleep(100);
+            expect(noble._discoveredPeripherals.has(idOf(DEV1))).to.equal(false);
+            for (const t of TABLES) {
+                expect(noble[t]).to.not.have.property(idOf(DEV1));
+            }
+            for (const t of BINDING_TABLES) {
+                expect(noble._bindings[t]).to.have.property(idOf(DEV1));
+            }
+            expect(warnLines(ctx)).to.have.length(1);
+            expect(warnLines(ctx)[0].msg).to.contain('gap table');
+        });
+
+        it('a noble without these tables does not break the tick', async () => {
+            const ctx = setup(FORGET);
+            delete ctx.noble._bindings;
+            delete ctx.noble._peripherals;
+            ctx.noble.advertise = undefined;
+            await sleep(150);
+            expect(warnLines(ctx)).to.have.length(1);
+        });
+
+        it('noble 2.8 fills exactly the tables that are pruned', () => {
+            let Noble;
+            try {
+                Noble = require('@stoprocent/noble/lib/noble.js');
+            } catch {
+                // the module may export differently; fall through to the check below
+            }
+            Noble = Noble && (Noble.Noble || Noble.default || Noble);
+            expect(Noble, 'noble class').to.be.a('function');
+            const instance = Object.create(Noble.prototype);
+            instance._peripherals = new Map();
+            instance._discoveredPeripherals = new Set();
+            instance._services = {};
+            instance._characteristics = {};
+            instance._descriptors = {};
+            const before = {};
+            for (const [k, v] of Object.entries(instance)) {
+                before[k] = v instanceof Map || v instanceof Set ? v.size : Object.keys(v).length;
+            }
+            instance._onDiscover('aabbccddee01', 'aa:bb:cc:dd:ee:01', 'public', true, {}, -60, false);
+            const changed = Object.keys(instance).filter(k => {
+                const v = instance[k];
+                return (v instanceof Map || v instanceof Set ? v.size : Object.keys(v).length) !== before[k];
+            });
+            // _createPeripheral fills four of them; _onDiscover (which calls it) adds _discoveredPeripherals
+            expect(changed.sort()).to.deep.equal([
+                '_characteristics',
+                '_descriptors',
+                '_discoveredPeripherals',
+                '_peripherals',
+                '_services',
+            ]);
+            // the engine accepts such tables
+            const ctx = setup(FORGET);
+            Object.assign(ctx.noble, {
+                _peripherals: instance._peripherals,
+                _discoveredPeripherals: instance._discoveredPeripherals,
+                _services: instance._services,
+                _characteristics: instance._characteristics,
+                _descriptors: instance._descriptors,
+            });
+            return sleep(300).then(() => {
+                expect(warnLines(ctx)).to.deep.equal([]);
+                expect(instance._peripherals.size).to.equal(0);
+                expect(instance._discoveredPeripherals.size).to.equal(0);
+                expect(instance._services).to.deep.equal({});
+            });
         });
     });
 
