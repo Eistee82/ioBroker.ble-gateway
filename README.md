@@ -61,7 +61,7 @@ freezes the adapter or js-controller. This also holds in compact mode.
   adapter process ends, whatever the reason, it kills the radio process in its exit
   handler, and a healthy radio process also ends when its IPC channel closes.
 - The radio process has a limited V8 heap (128 MB).
-- When the controller comes back after a power loss, the radio process restarts at once, because noble cannot reopen the controller inside the same process.
+- When the controller comes back after a power loss, the radio process restarts promptly (after the normal restart wait), because noble cannot reopen the controller inside the same process.
 - `info.connection` is true while the radio process is ready and the controller
   is on.
 
