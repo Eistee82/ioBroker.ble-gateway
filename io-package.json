@@ -1,8 +1,21 @@
 {
   "common": {
     "name": "ble-gateway",
-    "version": "0.3.0-alpha.1",
+    "version": "0.3.0-alpha.2",
     "news": {
+      "0.3.0-alpha.2": {
+        "en": "The radio process forgets devices it has not seen for 10 minutes, so its memory no longer grows with every new random address",
+        "de": "Der Funk-Prozess vergisst Geräte, die er 10 Minuten nicht gesehen hat, sodass sein Speicher nicht mehr mit jeder neuen Zufallsadresse wächst",
+        "ru": "Радиопроцесс забывает устройства, которые не появлялись 10 минут, поэтому его память больше не растёт с каждым новым случайным адресом",
+        "pt": "O processo de rádio esquece dispositivos que não vê há 10 minutos, de modo que a sua memória já não cresce a cada novo endereço aleatório",
+        "nl": "Het radioproces vergeet apparaten die het 10 minuten niet heeft gezien, zodat het geheugen niet meer groeit met elk nieuw willekeurig adres",
+        "fr": "Le processus radio oublie les appareils qu'il n'a pas vus depuis 10 minutes, de sorte que sa mémoire ne grandit plus à chaque nouvelle adresse aléatoire",
+        "it": "Il processo radio dimentica i dispositivi che non vede da 10 minuti, così la sua memoria non cresce più a ogni nuovo indirizzo casuale",
+        "es": "El proceso de radio olvida los dispositivos que no ha visto en 10 minutos, de modo que su memoria ya no crece con cada nueva dirección aleatoria",
+        "pl": "Proces radia zapomina urządzenia, których nie widział od 10 minut, więc jego pamięć nie rośnie już z każdym nowym losowym adresem",
+        "uk": "Радіопроцес забуває пристрої, яких не бачив 10 хвилин, тому його пам'ять більше не зростає з кожною новою випадковою адресою",
+        "zh-cn": "无线进程会忘记 10 分钟内未见过的设备，因此其内存不再随每个新的随机地址而增长"
+      },
       "0.3.0-alpha.1": {
         "en": "The radio process restarts promptly (after the normal restart wait) when the Bluetooth controller is back after a power loss, instead of waiting up to 5 minutes",
         "de": "Der Funk-Prozess startet zügig neu (nach der normalen Wartezeit), wenn der Bluetooth-Controller nach einem Stromverlust zurückkommt, statt bis zu 5 Minuten zu warten",

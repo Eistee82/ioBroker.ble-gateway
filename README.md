@@ -62,6 +62,7 @@ freezes the adapter or js-controller. This also holds in compact mode.
   handler, and a healthy radio process also ends when its IPC channel closes.
 - The radio process has a limited V8 heap (128 MB).
 - When the controller comes back after a power loss, the radio process restarts promptly (after the normal restart wait), because noble cannot reopen the controller inside the same process.
+- noble keeps data for every address it ever saw, and phones rotate their random addresses. Every 30 s the radio process therefore forgets the devices that noble has not seen for 10 minutes and that nothing uses (no connection, no waiting connect), so its memory stays flat.
 - `info.connection` is true while the radio process is ready and the controller
   is on.
 
@@ -291,6 +292,9 @@ service UUID as plain string, like before.
    Placeholder for the next version (at the beginning of the line):
    ### **WORK IN PROGRESS**
 -->
+### 0.3.0-alpha.2 (2026-12-05)
+* The radio process forgets devices it has not seen for 10 minutes, so its memory no longer grows with every new random address
+
 ### 0.3.0-alpha.1 (2026-12-05)
 * The radio process restarts promptly (after the normal restart wait) when the Bluetooth controller is back after a power loss, instead of waiting up to 5 minutes (noble cannot reopen the controller inside the same process)
 
